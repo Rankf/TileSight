@@ -33,6 +33,10 @@ from .validation import (
 )
 from .compare import ComparisonResult, Observation, compare
 from .perfetto import export_perfetto, perfetto_trace
+from .sampling import (
+    SamplingAnalysis, SamplingGeometry, SamplingScenario, SamplingWorkload,
+    analyze_sampling, sampling_io_program,
+)
 
 __all__ = [
     "BufferRef", "KernelBuilder", "Measurement", "TensorRef", "TensorSlice", "ValidationCase", "ValidationReport",
@@ -48,5 +52,7 @@ __all__ = [
     "Store", "Sync", "TileAccess", "Traffic", "TrafficAssumption", "TrafficInterval", "TrafficShare",
     "UnsupportedError", "WorkAxis", "WorkGroup", "WorkGroupSummary", "WorkRun",
     "WorkUnits", "analyze", "compare", "done", "export_perfetto", "perfetto_trace",
+    "SamplingAnalysis", "SamplingGeometry", "SamplingScenario", "SamplingWorkload",
+    "analyze_sampling", "sampling_io_program",
     "program_from_snapshot", "program_to_snapshot", "start",
 ]

@@ -11,4 +11,6 @@ from .modeling.program import (
     Sequence, Store, Sync, TileAccess, TrafficAssumption, WorkAxis, WorkGroup, WorkRun,
     WorkUnits, analyze, compare, done, export_perfetto, program_from_snapshot,
     program_to_snapshot, start,
+    SamplingAnalysis, SamplingGeometry, SamplingScenario, SamplingWorkload,
+    analyze_sampling, sampling_io_program,
 )
