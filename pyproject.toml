@@ -64,6 +64,7 @@ exclude = ["tests*", "tilesight.modeling.tests*"]
 
 [tool.setuptools.package-data]
 tilesight = ["*.json", "*.yaml", "*.yml"]
+"tilesight.arch" = ["sampling_s5000.json"]
 
 [tool.black]
 line-length = 100
