@@ -40,6 +40,9 @@ python examples/fa3_fa4_schedule_modes.py
 python examples/flashmla_decode.py --num-splits 4
 ```
 
+The [sampling model guide](examples/sampling.md) covers TopK and TopP dispatch,
+native wave analysis, and the S5000 calibration.
+
 The [GPU measurement guide](micro_benchmark/README.md) covers NVIDIA SM and AMD
 gfx selection, DRAM concurrency scans and optional communication tests.
 
