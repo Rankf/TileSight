@@ -157,7 +157,8 @@ def _program_payload(program: Program) -> Dict[str, Any]:
         op: Op = x
         def side(value: Any) -> Any:
             return value if isinstance(value, (str, type(None))) else {"tensor": value.tensor, "items": [list(i) for i in value.items],
-                                                                           "volume_only": value.volume_only}
+                                                                           "volume_only": value.volume_only,
+                                                                           "region_bytes": value.region_bytes}
         return {"op": op.name, "kind": op.kind, "role": op.actor, "window": op.window, "src": side(op.src),
                 "dst": side(op.dst), "engine": op.engine, "inputs": list(op.inputs), "output": op.output,
                 "work_per_element": [list(w) for w in op.ops]}
@@ -230,9 +231,14 @@ def builder(profile: Profile, *, include_mir: bool = True) -> Any:
     promoted = profile.chip_calibration is not None
     arch_obj = backend.arch(profile.arch_name, profile.arch_profile) if (profile.mir_work or promoted) and facts else None
 
+    metadata = {}
+    if profile.finite_l2:
+        metadata["finite_l2"] = True
+    if profile.arch_name == "S5000" and profile.capture.target_arch.removeprefix("musa:") == "mp_31":
+        metadata["frontend_trace_event_budget"] = 250_000
+
     def build_at(residency):
-        native = build(program, sight, residency=residency, mechanisms=device.mechanisms,
-                       metadata={"finite_l2": True} if profile.finite_l2 else None)
+        native = build(program, sight, residency=residency, mechanisms=device.mechanisms, metadata=metadata)
         if promoted and arch_obj is not None and device.dynamic_shared_bytes is not None:
             launch = native.launches[0]
             capacity = arch_obj.configurable_smem_capacity
@@ -247,7 +253,8 @@ def builder(profile: Profile, *, include_mir: bool = True) -> Any:
             lanes = lane_enumeration_ids(program.items) if promoted else ()
             actors = dict(program.actor_threads) if profile.static_precision else {}
             components = match_mir_components(native.launches[0], facts.loop_components,
-                                              lane_loops=lanes, actor_threads=actors) if profile.static_precision else ()
+                                              lane_loops=lanes, actor_threads=actors) if (
+                                                  profile.static_precision and len(facts.loop_components) > 1) else ()
             return inject_mir(native, facts, arch_obj.occupancy_warp_size, lane_loops=lanes,
                               component_bindings=components, actor_threads=actors)
         return native
@@ -287,7 +294,12 @@ def _estimate_profile(profile, *, clock_overrides=None, residency_override=None)
     profile.status = "complete"
 
 
+_MCC_FALLBACK_NOTE = "Offline MCC unavailable. Using the TIR-only residency limits."
+
+
 def _load_compiler_facts(profile, *, compile_flags=(), cache_dir=None):
+    profile.compiler_facts = None
+    profile.compiler_refusal = None
     if profile.capture is None:
         return
     capture = profile.capture
@@ -297,7 +309,7 @@ def _load_compiler_facts(profile, *, compile_flags=(), cache_dir=None):
                                              compile_flags=split_compile_flags(compile_flags), cache_dir=cache_dir)
     except Refusal as refusal:
         profile.compiler_refusal = refusal.payload()
-        profile.notes.append("Offline MCC unavailable. Using the TIR-only residency limits.")
+        profile.notes.append(_MCC_FALLBACK_NOTE)
 
 
 def profile_with_mcc(baseline: Profile, *, compile_flags=(), cache_dir=None) -> Profile:
@@ -307,9 +319,9 @@ def profile_with_mcc(baseline: Profile, *, compile_flags=(), cache_dir=None) -> 
         count = len(baseline.residency.notes)
         if count:
             del notes[-count:]
-    profile = replace(baseline, notes=notes)
+    profile = replace(baseline, notes=[note for note in notes if note != _MCC_FALLBACK_NOTE])
     _load_compiler_facts(profile, compile_flags=compile_flags, cache_dir=cache_dir)
-    if profile.compiler_facts is not None and baseline.status == "complete":
+    if profile.program is not None and (baseline.status == "complete" or profile.compiler_facts is not None):
         profile = replace(profile, status="refused", refusal=None, estimate=None, residency=None)
         try:
             _estimate_profile(profile, clock_overrides=profile.context.get("clock_overrides"))
@@ -353,6 +365,12 @@ def profile_request(kernel: KernelRequest, *, arch: str = "H200_SXM", arch_profi
                       static_precision=promoted and s5000_static_precision)
     factory_flags = ()
     try:
+        target = kernel.target_arch
+        musa_arch = arch == "S5000"
+        if (target.startswith(("mp_", "musa")) and not musa_arch) or (target.startswith("sm_") and musa_arch):
+            raise Refusal("TARGET_ARCH_MISMATCH",
+                          f"Target {target!r} is incompatible with architecture {arch!r}. "
+                          "Use --arch S5000 for MUSA targets and a CUDA architecture for sm_* targets.")
         if prim_func is None:
             resolved = resolve(kernel)
             prim_func, configs = resolved.prim_func, dict(resolved.pass_configs)

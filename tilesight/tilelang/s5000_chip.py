@@ -126,18 +126,12 @@ def private_traffic(facts, launch, lane_loops, actor_threads):
     units = launch.effective_work_units()
     counts = units.group_counts()
     by_id = {loop.loop_id: loop for loop in launch.loops()}
-    physical = [loop for loop in by_id.values() if loop.loop_id not in lane_loops
-                and any(launch.bound_trip_count(loop, group) > 1 for _, group in units.groups)]
 
     def trips(loop):
         return sum(counts[key] * launch.bound_trip_count(loop, grp)
                    for key, grp in units.groups) / sum(counts.values())
 
-    if len(components) == len(physical) == 1:
-        mapping = ((physical[0].loop_id, None, components[0]),)
-    else:
-        mapping = match_mir_components(launch, components, lane_loops=lane_loops,
-                                       actor_threads=actor_threads)
+    mapping = match_mir_components(launch, components, lane_loops=lane_loops, actor_threads=actor_threads)
     proven = {id(part): (trips(by_id[name]), actor_threads.get(role, launch.threads))
               for name, role, part in mapping}
     repeated = 0.0

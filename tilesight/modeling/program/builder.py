@@ -657,7 +657,7 @@ class KernelBuilder:
 
     def copy_volume(self, tensor: TensorRef, buffer: BufferRef, *, write: bool, engine: str,
                     name: str, actor: Optional[str] = None, window_offset: int = 0,
-                    footprint: Optional[TensorRef] = None) -> Op:
+                    footprint: Optional[TensorRef] = None, region_bytes: Optional[float] = None) -> Op:
         """Copy a tile with known volume, backing footprint and unknown address mapping."""
         if tensor.dtype != buffer.dtype:
             raise ContractError("volume transfer requires a matching storage dtype")
@@ -667,11 +667,14 @@ class KernelBuilder:
         original = footprint or tensor
         metadata = {"volume_only": True, "tensor_dtype": tensor.dtype, "tensor": original.name,
                     "tensor_bytes": _elements(original.shape) * original.element_bytes}
+        volume = buffer.bytes if region_bytes is None else region_bytes
+        if not 0 < volume <= buffer.bytes:
+            raise ContractError("volume transfer region must fit the on-chip buffer")
         if write:
-            op = Store(self._unique(name), buffer.storage, "global", engine, bytes=buffer.bytes,
+            op = Store(self._unique(name), buffer.storage, "global", engine, bytes=volume,
                        actor=actor, reads=(buffer.name,), metadata=metadata)
         else:
-            op = Load(self._unique(name), "global", buffer.storage, engine, bytes=buffer.bytes,
+            op = Load(self._unique(name), "global", buffer.storage, engine, bytes=volume,
                       actor=actor, reads=(buffer.name,) if carried else (),
                       writes=(buffer.name,) if plain else (), metadata=metadata)
         return self._record(op, plain if write else [], [] if write else plain, carried, actor,

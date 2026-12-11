@@ -169,6 +169,7 @@ class Slice:
     tensor: str
     items: Tuple[Any, ...]          # ("tile", axis) | ("pick", (axes...)) | ("full",)
     volume_only: bool = False
+    region_bytes: Optional[float] = None
 
 
 @dataclass
@@ -813,21 +814,29 @@ class _Walker:
         if note not in self.notes:
             self.notes.append(note)
 
-    def _volume_slice(self, tensor: Tensor, what: str) -> Slice:
+    def _volume_slice(self, tensor: Tensor, what: str, region_bytes: Optional[float] = None) -> Slice:
         note = "non_affine_or_indirect_index: %s uses logical access volume without inferred cache reuse" % what
         if note not in self.notes:
             self.notes.append(note)
-        return Slice(tensor.name, (), volume_only=True)
+        return Slice(tensor.name, (), volume_only=True, region_bytes=region_bytes)
 
-    def _region_slice(self, region: _Region, shape: Tuple[int, ...], what: str) -> Slice:
+    def _region_slice(self, region: _Region, shape: Tuple[int, ...], what: str, *, partial: bool = False) -> Slice:
+        if (len(region.mins) != len(region.extents) or len(region.extents) != len(region.buffer.shape)
+                or any(e <= 0 for e in region.extents)
+                or tuple(e for e in region.extents if e != 1) != tuple(e for e in shape if e != 1)):
+            raise Refusal("REGION_SHAPE_MISMATCH",
+                          f"{what}: global region {region.extents} does not match buffer region {shape}")
+        region_bytes = _elements(region.extents) * DTypeSpec(_dtype(region.buffer.dtype)).storage_bytes
+        if partial:
+            return self._volume_slice(self._declared_tensor(region.buffer), f"{what} (partial buffer)", region_bytes)
         try:
-            return self._slice(region, shape, what)
+            return replace(self._slice(region, what), region_bytes=region_bytes)
         except Refusal as error:
             if error.code not in ("INDEX_UNSUPPORTED", "UNBOUND_SYMBOL"):
                 raise
-            return self._volume_slice(self._declared_tensor(region.buffer), "%s (%s)" % (what, error.message))
+            return self._volume_slice(self._declared_tensor(region.buffer), f"{what} ({error.message})", region_bytes)
 
-    def _slice(self, region: _Region, tile_shape: Tuple[int, ...], what: str) -> Slice:
+    def _slice(self, region: _Region, what: str) -> Slice:
         """Global region -> tiled / picked / full dimensions of a tensor declaration.
 
         A region that covers block ``h`` of ``m`` equal blocks of each tile step
@@ -839,7 +848,6 @@ class _Walker:
 
         base = self._declared_tensor(region.buffer)
         items: List[Any] = []
-        tiled: List[int] = []
         box: List[Optional[Tuple[str, int, int]]] = [None] * len(region.mins)
         for dim, (start, extent) in enumerate(zip(region.mins, region.extents)):
             if dim in base.squeeze:
@@ -850,7 +858,6 @@ class _Walker:
             start = self._split_axes(self.env.subst(start))
             if extent == full and isinstance(start, self.tirx.IntImm) and int(start.value) == 0:
                 items.append(("full",))
-                tiled.append(extent)
                 continue
             if extent == 1:
                 axes, first, count = self._pick_range(start, what)
@@ -864,7 +871,6 @@ class _Walker:
             if terms is not None and not terms[0] and 0 <= terms[1] and terms[1] + extent <= full:
                 box[dim] = ("range", terms[1], extent)                  # one fixed range
                 items.append(("full",))
-                tiled.append(extent)
                 continue
             if terms is None or len(terms[0]) != 1:
                 raise Refusal("INDEX_UNSUPPORTED", "%s: %s[dim %d] starts at %s, not a tile" % (what, base.name, dim, start))
@@ -884,9 +890,6 @@ class _Walker:
             else:
                 raise Refusal("INDEX_UNSUPPORTED", "%s: %s[dim %d] steps %d with tile %d at %d"
                               % (what, base.name, dim, coeff, extent, offset))
-            tiled.append(extent)
-        if tuple(e for e in tiled if e != 1) != tuple(e for e in tile_shape if e != 1):
-            raise Refusal("INDEX_UNSUPPORTED", "%s: global tile %r does not match buffer %r" % (what, tuple(tiled), tile_shape))
         if not any(box):
             self._whole(base, what)
             return Slice(base.name, tuple(items))
@@ -1170,6 +1173,7 @@ class _Walker:
         probability = 0.5 if both else 1.0
         assumption = "equal then/else issue mix" if both else "upper bound for one guarded arm"
         self.notes.append("guarded_predicate: %s (%s)" % (condition, assumption))
+        self._predicate_work(condition, actor, out)
         bindings, loads = dict(self.env.vmap), dict(self.env.loads)
         try:
             for arm in (stmt.then_case, stmt.else_case):
@@ -1183,6 +1187,32 @@ class _Walker:
                 out.extend(statements)
         finally:
             self.env.vmap, self.env.loads = bindings, loads
+
+    def _predicate_work(self, condition: Any, actor: Any, out: List[Any]) -> None:
+        """Price a guard once at its enclosing frequency, before either arm."""
+        tirx = self.tirx
+        lanes = []
+        shape = (1,)
+        if self.thread_var is not None and self._refers([condition], self.thread_var):
+            lane, threads, index = self._thread_lane(actor)
+            condition = tirx.stmt_functor.substitute(condition, {self.thread_var: index})
+            lanes = [(lane, threads, "thread")]
+            shape = (threads,)
+        loads: Dict[Any, Any] = {}
+        def collect(node):
+            if isinstance(node, tirx.BufferLoad) and not (
+                    self._scope(node.buffer) == "local.var" and node.buffer.data not in self.data_vars):
+                loads.setdefault((self._name(node.buffer), tuple(str(i) for i in node.indices)), node)
+
+        tirx.stmt_functor.post_order_visit(tirx.Evaluate(condition), collect)
+        inputs = [self._element_operand(load, lanes, actor, out) for load in loads.values()]
+        ops, compute = _count_ops(condition, self.env)
+        if ops:
+            name = self._unique("predicate")
+            scratch = self._hidden(name, shape, condition.dtype)
+            out.append((actor, Op("elementwise", name, inputs=tuple(item[0] for item in inputs),
+                                  output=scratch.name, ops=ops, compute_dtype=compute,
+                                  mapped_inputs=tuple(name for name, dims, _ in inputs if dims != shape))))
 
     def _predicated(self, stmt: Any, actor: Any, out: List[Any]) -> None:
         """Element statements under a thread predicate run on the selected threads; the selection
@@ -1200,11 +1230,12 @@ class _Walker:
                 self._guarded(stmt, actor, out, cond)
                 return
             (chosen if int(value.value) else rest).append(t)
+        arms = ((chosen, stmt.then_case), (rest, stmt.else_case))
         if any(any(b - a != selection[1] - selection[0] for a, b in zip(selection, selection[1:]))
-               for selection in (chosen, rest) if len(selection) > 2):
+               for selection, body in arms if body is not None and len(selection) > 2):
             self._guarded(stmt, actor, out, cond)
             return
-        for selection, body in ((chosen, stmt.then_case), (rest, stmt.else_case)):
+        for selection, body in arms:
             if body is None or not selection:
                 continue
             step = selection[1] - selection[0] if len(selection) > 1 else 1
@@ -1427,17 +1458,28 @@ class _Walker:
                 return buf, ("write" if write else "read", terms[1] % slots)
         raise Refusal("RING_INDEX_UNSUPPORTED", "%s slot index %s is not (loop + c) %% %d" % (buf.name, index, slots))
 
+    def _global_copy_slice(self, global_region: _Region, local_region: _Region, buffer: Buf) -> Slice:
+        local_shape = tuple(self.env.const(e, "buffer shape") for e in local_region.buffer.shape)
+        if (len(local_shape) != len(local_region.mins) or len(local_shape) != len(local_region.extents)
+                or any(not 0 < extent <= size for extent, size in zip(local_region.extents, local_shape))):
+            raise Refusal("REGION_SHAPE_MISMATCH",
+                          f"{buffer.name}: region {local_region.extents} does not fit allocation {local_shape}")
+        if self.stage_kind.get(self._name(local_region.buffer)) and local_region.extents[0] != 1:
+            raise Refusal("REGION_SHAPE_MISMATCH", f"{buffer.name}: copy spans more than one stage slot")
+        return self._region_slice(global_region, local_region.extents, f"copy of {buffer.name}",
+                                  partial=_elements(local_region.extents) != _elements(buffer.shape))
+
     def _copy(self, call: Any, name: str, actor: Any, out: List[Any]) -> None:
         src, dst = self._region(call.args[0]), self._region(call.args[1])
         src_global, dst_global = self._scope(src.buffer) == "global", self._scope(dst.buffer) == "global"
         engine = "tma" if name == "tl.tileop.tma_copy" else ("cp_async" if name == "tl.tileop.async_copy" else None)
         if src_global and not dst_global:
             buf, ring = self._on_chip(dst, "copy destination", write=True)
-            sl = self._region_slice(src, buf.shape, "copy %s -> %s" % (src.buffer.name, buf.name))
+            sl = self._global_copy_slice(src, dst, buf)
             out.append((actor, Op("load", self._unique("load_" + src.buffer.name), src=sl, dst=buf.name, engine=engine, ring=ring)))
         elif dst_global and not src_global:
             buf, ring = self._on_chip(src, "copy source")
-            sl = self._region_slice(dst, buf.shape, "copy %s -> %s" % (buf.name, dst.buffer.name))
+            sl = self._global_copy_slice(dst, src, buf)
             out.append((actor, Op("store", self._unique("store_" + dst.buffer.name), src=buf.name, dst=sl, engine=engine, ring=ring)))
         elif not src_global and not dst_global:
             a, ring_a = self._on_chip(src, "copy source")
@@ -2325,7 +2367,7 @@ def _rename_axis(items: List[Any], old: str, new: str) -> None:
                 setattr(op, attr, Slice(value.tensor, tuple(
                     ("tile", new) if item == ("tile", old) else
                     (("pick", tuple(new if a == old else a for a in item[1])) if item[0] == "pick" else item)
-                    for item in value.items), value.volume_only))
+                    for item in value.items), value.volume_only, value.region_bytes))
 
 
 def _structure(walked: List[Tuple[Optional[Tuple[int, int]], Any]], walker: _Walker) -> Tuple[List[Any], Tuple[str, ...]]:
@@ -2498,7 +2540,7 @@ def _apply_splits(items: List[Any], splits: Dict[str, Tuple[str, str, int]]) -> 
             new_items = []
             for item in value.items:
                 if item[0] == "tile" and item[1] in splits:
-                    setattr(op, attr, Slice(value.tensor, (), volume_only=True))
+                    setattr(op, attr, Slice(value.tensor, (), volume_only=True, region_bytes=value.region_bytes))
                     break
                 if item[0] == "pick":
                     axes: List[str] = []
@@ -2506,7 +2548,8 @@ def _apply_splits(items: List[Any], splits: Dict[str, Tuple[str, str, int]]) -> 
                         axes.extend((splits[axis][0], splits[axis][1]) if axis in splits else (axis,))
                     item = ("pick", tuple(axes))
                 new_items.append(item)
-            setattr(op, attr, Slice(value.tensor, tuple(new_items), value.volume_only))
+            else:
+                setattr(op, attr, Slice(value.tensor, tuple(new_items), value.volume_only, value.region_bytes))
 
 
 def translate(capture: Capture, bindings: Mapping[str, Any]) -> Program:

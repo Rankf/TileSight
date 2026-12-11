@@ -432,14 +432,15 @@ def _apply_issue_and_footprint(launch, moves, units, accesses, per_group, overri
     jobs = []
     for site in moves:
         op = site.op
-        if op.op_id not in accesses:
+        # Explicit assumptions are already per execution, including issue weighting.
+        if op.op_id not in accesses or op.op_id in overrides:
             continue
         fraction = expected_issue_fraction(op)
         metadata = dict(op.metadata)
-        bounded = (isinstance(op, Load) and op.op_id not in overrides and
+        bounded = (isinstance(op, Load) and
                    metadata.get("volume_only") and metadata.get("tensor_bytes", 0) > 0)
         entry = accesses[op.op_id]
-        shadow = (capacity is not None and isinstance(op, Load) and op.op_id not in overrides
+        shadow = (capacity is not None and isinstance(op, Load)
                   and entry.interval.structural_approximation == "stable_shadow_representative_iteration"
                   and op.access is not None)
         if fraction == 1.0 and not bounded and not shadow:

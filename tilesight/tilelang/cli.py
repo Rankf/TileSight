@@ -36,7 +36,7 @@ def _json_object(value: str, option: str) -> Dict[str, Any]:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m tilesight.tilelang", description=__doc__.split("\n")[0])
     p.add_argument("entry", metavar="FILE:FUNCTION", help="kernel object or factory in a Python file")
-    p.add_argument("--target", required=True, help="CUDA architecture, e.g. sm_90a")
+    p.add_argument("--target", required=True, help="Target architecture, e.g. sm_90a or mp_31")
     p.add_argument("--output", required=True, metavar="REPORT.json")
     p.add_argument("--report-dir", metavar="DIR", help="also write report.html, CSV tables and a Perfetto trace")
     p.add_argument("--factory-args", default="{}", metavar="JSON|@FILE")
@@ -45,7 +45,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--bindings", default="{}", metavar="JSON|@FILE",
                    help="shape symbols, integer scalar parameters or declared input contents")
     p.add_argument("--prim-func", help="PrimFunc name when the entry returns an IRModule with several")
-    p.add_argument("--arch", default="H200_SXM", help="TileSight architecture class")
+    p.add_argument("--arch", default="H200_SXM", help="TileSight architecture class (use S5000 for mp_31)")
     p.add_argument("--arch-profile", default="set_to_microbench", help="method that sets the architecture constants")
     p.add_argument("--no-mcc", action="store_true", help="use TIR-only analysis")
     p.add_argument("--observation", metavar="OBSERVATION.json", help="NCU observation for a joint analysis")

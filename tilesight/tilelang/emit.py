@@ -35,7 +35,7 @@ def _engine(op: Op, storage: str, mechanisms: Tuple[str, ...], notes: List[str])
 def build(program: Program, sight: Any, *, residency: Any = "auto", mechanisms: Tuple[str, ...] = (),
           metadata: Optional[Dict[str, Any]] = None) -> Any:
     kb = sight.KernelBuilder("main", grid=dict(program.grid), threads=program.threads, residency=residency,
-                             metadata={"frontend_trace_event_budget": 250_000, **dict(metadata or {})})
+                             metadata=metadata)
     tiles = sight.tiles
     tensors = {name: kb.tensor(name, t.shape, t.dtype) for name, t in program.tensors.items()}
     refs: Dict[str, Any] = {}
@@ -120,7 +120,7 @@ def build(program: Program, sight: Any, *, residency: Any = "auto", mechanisms: 
             declared = program.tensors[sl.tensor]
             original = tensors.get(declared.source, tensors[sl.tensor])
             kb.copy_volume(tensors[sl.tensor], buffer, write=write, engine=engine, name=name,
-                           footprint=original, **options)
+                           footprint=original, region_bytes=sl.region_bytes, **options)
         elif write:
             kb.copy(buffer, tensor_view, engine=engine, name=name, **options)
         else:
@@ -275,7 +275,7 @@ def match_mir_components(launch, components, *, lane_loops=(), actor_threads=Non
     """
     from tilesight.modeling.program.contract import Compute, Load, Pipeline, Store
 
-    if len(components) < 2:
+    if not components:
         return ()
     actors = actor_threads or {}
     groups = launch.effective_work_units().groups

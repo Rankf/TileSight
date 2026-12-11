@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 from typing import Optional, Sequence
@@ -18,7 +19,7 @@ from typing import Optional, Sequence
 from .capture import compiler_identity
 from .errors import Refusal
 
-MCC = "/usr/local/musa/bin/mcc"
+_DEFAULT_MCC = "/usr/local/musa/bin/mcc"
 _LATE_PASS = "mtgpu-linear-scan-fence-setting"
 _ENTRY = re.compile(r"(?m)^\[mtgpu as info\] Compiling entry function '([^']+)'")
 _MIR_FUNCTION = re.compile(r"(?m)^# Machine code for function ([^:]+):")
@@ -338,8 +339,9 @@ def _identity(mcc: str) -> str:
 
 def extract(kernel_source: str, *, symbol: str, target_arch: str = "mp_31",
             compile_flags: Sequence[str] = (), cache_dir: Optional[Path] = None,
-            mcc: str = MCC, timeout: int = 120) -> CompilerFacts:
+            mcc: Optional[str] = None, timeout: int = 120) -> CompilerFacts:
     """Compile one captured translation unit without loading or launching it."""
+    mcc = mcc or os.environ.get("MUSA_MCC") or shutil.which("mcc") or _DEFAULT_MCC
     arch = target_arch.removeprefix("musa:")
     if arch != "mp_31" or not kernel_source:
         raise Refusal("MCC_INPUT_UNSUPPORTED", "offline MCC requires MP31 kernel source")

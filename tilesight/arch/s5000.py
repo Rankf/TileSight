@@ -57,7 +57,7 @@ class S5000(Arch):
 
     def set_to_microbench(self):
         self.set_to_spec()
-        self._compute_at(1.75e9)  # MCU active core clock in gemm_mcu_1206.
+        self._compute_at(1.75e9)  # Measured S5000 MCU active core clock.
         self.ddr_max_util = 0.876
         self.l2_max_util = 0.342
         self.l1_max_util = 0.95

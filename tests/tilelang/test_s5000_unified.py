@@ -66,9 +66,11 @@ def test_capture_musa(kernels, index):
 
 @needs_tilelang
 def test_mcc_and_residency(kernels, tmp_path):
+    import os
+    import shutil
     from pathlib import Path
 
-    if not Path("/usr/local/musa/bin/mcc").is_file():
+    if not (os.environ.get("MUSA_MCC") or shutil.which("mcc") or Path("/usr/local/musa/bin/mcc").is_file()):
         pytest.skip("MCC is required")
     profile = profile_primfunc(kernels[0], target_arch="mp_31", arch="S5000")
     assert profile.status == "complete", profile.refusal
@@ -208,26 +210,6 @@ def test_extern_work_and_async_barrier(kernels):
     assert any(("pow", 1.0, "sfu") in op.ops for op in program.items)
 
 
-def test_multistage_runner_composes_only_complete_launches(monkeypatch, tmp_path):
-    pytest.importorskip("tools.eval_s5000_unified_205")
-    from tools import eval_s5000_unified_205 as runner
-
-    monkeypatch.setattr(runner, "profile_stage", lambda latency, *_: {
-        mode: {"status": "ok", "predicted_us": latency, "tir_ops": 1} for mode in runner.MODES
-    })
-    fixture = dict(case="test", op="test", stages=2, binding="test", inventory_family="test")
-    monkeypatch.setattr(runner, "reconstruct", lambda *_: ([1.5, 2.0], {}, None, "fixture"))
-    complete = runner.predict(fixture, {}, tmp_path)
-    assert all(complete[mode]["predicted_us"] == 3.5 for mode in runner.MODES)
-    assert len(complete["stage_profiles"]) == 2
-
-    monkeypatch.setattr(runner, "reconstruct", lambda *_: ([1.5], {}, None, "fixture"))
-    incomplete = runner.predict(fixture, {}, tmp_path)
-    assert all(incomplete[mode]["code"] == "MULTI_KERNEL_OP" for mode in runner.MODES)
-    assert all(incomplete[mode]["predicted_us"] is None for mode in runner.MODES)
-    assert len(incomplete["stage_profiles"]) == 1
-
-
 def test_volume_only_compulsory_reads_use_backing_footprint():
     import tilesight
 
@@ -263,49 +245,13 @@ def test_two_arm_tir_expected_issue_does_not_double_memory(kernels):
     assert profile.status == "complete", profile.refusal
     assert any("equal then/else" in note for note in profile.program.notes)
     assert profile.result.launches["main"].traffic_total.payload_write_bytes == pytest.approx(512 * 4)
-    assert all(op.issue_fraction == 0.5 for op in profile.program.items)
-
-
-def test_chip_constants_and_prediction_are_bounded_and_label_free():
-    pytest.importorskip("tools.s5000_legacy_model")
-    from dataclasses import fields, replace
-    import inspect
-    from tools.s5000_legacy_model import S5000ChipCalibration, S5000Work
-
-    work = S5000Work(10, 9, 8, 20, 0.5, 1.0, 0.25)
-    base = S5000ChipCalibration()
-    assert base.predict_us(work) == 10
-    assert list(inspect.signature(base.predict_us).parameters) == ["work"]
-    assert all(field.name not in {"op", "family", "domain", "case_id"} for field in fields(work))
-    for field, low_or_high in zip(fields(base), (1.0, 0.5, 0.5, 0.05, 1.0, 1.0, 1.0)):
-        assert replace(base, **{field.name: low_or_high}).predict_us(work) > base.predict_us(work)
-    for field, (low, _) in zip(fields(base), base.BOUNDS):
-        with pytest.raises(ValueError, match=field.name):
-            replace(base, **{field.name: low - 0.01})
-
-
-def test_lofo_splits_and_fit_exclude_held_out_family():
-    pytest.importorskip("tools.eval_s5000_unified_lofo")
-    pytest.importorskip("tools.s5000_legacy_model")
-    from tools.eval_s5000_unified_lofo import fit_chip, lofo_splits
-    from tools.s5000_legacy_model import S5000Work
-
-    labels = ("a", "a", "b", "b", "c")
-    splits = lofo_splits(labels, (0, 1, 2, 3))
-    assert splits["c"][1] == ()
-    for family, (train, test) in splits.items():
-        assert set(train).isdisjoint(test)
-        assert all(labels[i] != family for i in train)
-        assert all(labels[i] == family for i in test)
-
-    work = (S5000Work(1, 0, 0, 0, 0, 0, 0),)
-    actual = [3.0, 3.0, 5.0, 5.0]
-    train, _ = splits["a"]
-    original, _ = fit_chip((work, actual[i]) for i in train)
-    actual[0:2] = [1e6, 1e6]
-    repeat, _ = fit_chip((work, actual[i]) for i in train)
-    assert repeat == original
-    assert original.predict_us(work[0]) == pytest.approx(5.0, abs=1e-3)
+    predicate = next(op for op in profile.program.items if op.kind == "load" and op.src.tensor == "I")
+    assert predicate.issue_fraction == 1.0
+    comparison = next(op for op in profile.program.items if op.name.startswith("predicate_"))
+    assert comparison.issue_fraction == 1.0 and ("cmp", 1, "cuda") in comparison.ops
+    writes = [op for op in profile.program.items if op.kind == "store"]
+    assert len(writes) == 2 and all(op.issue_fraction == 0.5 for op in writes)
+    assert profile.result.launches["main"].traffic_total.payload_read_bytes == pytest.approx(512 * 4 + 4 * 4)
 
 
 @needs_tilelang
@@ -326,112 +272,6 @@ def test_carried_parallel_point_is_not_replicated_by_implicit_threads(kernels):
     assert any("parallel_point_loop" in note for note in profile.program.notes)
     assert profile.result.launches["main"].traffic_total.payload_read_bytes == pytest.approx(128 * 4 * 4)
     assert all(buf.shape == (1,) for name, buf in profile.program.buffers.items() if "v__lanes" in name)
-
-
-def test_s5000_pipe_work_uses_effective_residency_and_priced_service():
-    pytest.importorskip("tools.s5000_ablation_model")
-    from types import SimpleNamespace as NS
-    from tools.s5000_ablation_model import pipe_work_from_profile, task4_pipe_work_from_profile
-
-    arch = S5000().set_to_microbench()
-    traffic = NS(ddr_read_bytes=arch.ddr_bandwidth * arch.ddr_max_util * 3e-6,
-                 ddr_write_bytes=0, l2_read_request_bytes=0,
-                 l2_write_request_bytes=arch.l2_bandwidth * arch.l2_max_util * 5e-6)
-    single_group = NS(key=NS(wave_kind="full"), count=252, service_s=(("tensor", 3e-6),))
-    full = NS(key=NS(wave_kind="full"), count=240,
-              service_s=(("tensor", 7e-6), ("cuda", 2e-6), ("sfu", 3e-6)))
-    tail = NS(key=NS(wave_kind="tail"), count=12, service_s=(("tensor", 44e-6),))
-    single_launch = NS(traffic_total=traffic, work_units=252, tail_work_units=12, residency=1,
-                       slots=60, active_sms=60, waves=5, spatial_scope="list_schedule_full_wave_costs")
-    shared_launch = NS(traffic_total=traffic, work_units=252, tail_work_units=12, residency=4,
-                       slots=240, active_sms=60, waves=2, spatial_scope="list_schedule_tail_active_sms")
-    single = NS(ops={"compute": NS(kind="compute", cost_groups=(single_group,))},
-                launches={"main": single_launch})
-    shared = NS(ops={"compute": NS(kind="compute", cost_groups=(full, tail))},
-                launches={"main": shared_launch})
-    facts = NS(instruction_family_counts={"synchronization": 2}, machine_opcode_counts={"ASYNC_SYNC": 2},
-               local_bytes=0, spill_load_bytes=0, spill_store_bytes=0)
-    profile = NS(status="complete", program=NS(items=[]), compiler_facts=facts,
-                 capture=NS(device=NS(thread_count=128, mechanisms=())),
-                 estimate=NS(kernel_body_s=10e-6, effective_residency=4, single=single, shared=shared))
-    old = task4_pipe_work_from_profile(profile, arch)
-    work = pipe_work_from_profile(profile, arch)
-    assert (old.resident_warps, old.exposed_sync_wave_sites) == (4, 10)
-    assert (work.effective_residency, work.resident_warps, work.waves, work.exposed_sync_wave_sites) == (4, 16, 2, 4)
-    assert (work.ddr_us, work.l2_us, work.tensor_us, work.scalar_us) == pytest.approx((3, 5, 18, 5))
-    assert work.tensor_us > work.body_us
-    assert work.scheduler_exposure == 0
-
-
-def test_s5000_surgical_memory_tiers_share_one_pipe():
-    pytest.importorskip("tools.s5000_ablation_model")
-    from dataclasses import replace
-    from tools.s5000_ablation_model import S5000ResidentPipeWork, S5000SurgicalCalibration
-
-    work = S5000ResidentPipeWork(
-        body_us=45, ddr_us=60, l2_us=60, tensor_us=0, scalar_us=0, local_l2_us=10,
-        resident_warps=16, saturation_warps=16, active_sms=60, sm_count=60, barrier_wave_sites=10,
-        exposed_sync_wave_sites=2, expansion_issue_us=500, bounded_scalar_us=1, underfill=0.75,
-        effective_residency=4, waves=2, legacy_ddr_service_us=45, legacy_compute_service_us=0,
-    )
-    base = S5000SurgicalCalibration()
-    assert base.predict_us(work) == 45
-    assert base.surgical_us(work) == 45
-    assert replace(base, ddr_rw_util_scale=0.5, local_spill_l2_multiplier=4).predict_us(work) == 90
-    assert replace(base, local_spill_l2_multiplier=4).predict_us(work) == 75
-    assert replace(base, mcc_inst_expansion_weight=4).predict_us(work) == pytest.approx(45, abs=0.001)
-    assert replace(base, barrier_sync_us_per_wave_site=0.1).predict_us(work) == pytest.approx(45.2)
-    assert base.predict_us(replace(work, l2_us=120)) == 45
-
-
-def test_s5000_pipes_overlap_spill_and_scalar_work_and_price_exposed_sync():
-    pytest.importorskip("tools.s5000_ablation_model")
-    from dataclasses import replace
-    from inspect import signature
-    from tools.s5000_ablation_model import (
-        S5000PipelineCalibration, S5000PipeWork, _exposed_sync_sites,
-    )
-
-    work = S5000PipeWork(body_us=100, ddr_us=90, l2_us=10, tensor_us=0, scalar_us=5,
-                         local_l2_us=10, resident_warps=16, saturation_warps=16, active_sms=60,
-                         sm_count=60, barrier_wave_sites=100, exposed_sync_wave_sites=3,
-                         expansion_issue_us=1000, bounded_scalar_us=10, underfill=0.75)
-    model = S5000PipelineCalibration(mcc_inst_expansion_weight=1, low_occupancy_latency_factor=2)
-    assert list(signature(model.predict_us).parameters) == ["work"]
-    assert model.predict_us(work) == pytest.approx(100)
-    assert model.predict_us(replace(work, resident_warps=8)) == pytest.approx(200)
-    assert replace(model, barrier_sync_us_per_wave_site=0.1).predict_us(work) == pytest.approx(100.3)
-    assert replace(model, ddr_rw_util_scale=0.5).predict_us(work) > model.predict_us(work)
-    assert model.predict_us(replace(work, local_l2_us=400)) > model.predict_us(work)
-    with pytest.raises(ValueError, match="local_spill_l2_multiplier"):
-        replace(model, local_spill_l2_multiplier=16)
-    opcodes = {"ASYNC_WAIT_BARIDIMM": 5, "ASYNC_SYNC": 2, "SHFL_SYNC_BFLY": 20, "ASYNC_ARRIVE": 8}
-    assert _exposed_sync_sites(opcodes, async_pipeline=True) == 2
-    assert _exposed_sync_sites(opcodes, async_pipeline=False) == 7
-
-
-def test_s5000_ablation_uses_disjoint_folds_and_excludes_shape_times():
-    pytest.importorskip("tools.eval_s5000_ablation")
-    pytest.importorskip("tools.s5000_ablation_model")
-    from tools.s5000_ablation_model import S5000PipeWork
-    from tools.eval_s5000_ablation import evaluate
-
-    work = S5000PipeWork(body_us=2, ddr_us=1, l2_us=1, tensor_us=0, scalar_us=0,
-                         local_l2_us=0, resident_warps=16, saturation_warps=16, active_sms=60,
-                         sm_count=60, barrier_wave_sites=0, exposed_sync_wave_sites=0,
-                         expansion_issue_us=0, bounded_scalar_us=0, underfill=0.75)
-    fixed = [dict(case=f"fixed-{i}", inventory_family=family, actual_us=3 + i)
-             for i, family in enumerate(("one", "one", "two", "two"))]
-    shapes = [dict(case="new-shape", inventory_family="one", actual_us=4.0)]
-    first = evaluate(3, fixed, shapes, lambda row: (work,))
-    changed_fixed = [dict(row, actual_us=30) if row["inventory_family"] == "one" else row
-                     for row in fixed]
-    later = evaluate(3, changed_fixed, [dict(shapes[0], actual_us=900)], lambda row: (work,))
-    assert first["folds"]["one"] == later["folds"]["one"]
-    assert first["shape_predictions"]["new-shape"]["lofo"] == later["shape_predictions"]["new-shape"]["lofo"]
-    same_fixed = evaluate(3, fixed, [dict(shapes[0], actual_us=900)], lambda row: (work,))
-    assert first["global_parameters"] == same_fixed["global_parameters"]
-    assert first["shape_predictions"] == same_fixed["shape_predictions"]
 
 
 def test_mp31_mir_cfg_separates_cycles_and_weighted_once_work():
@@ -539,32 +379,6 @@ def test_s5000_inner_dispatch_scales_by_cta_and_keeps_neutral_body():
     assert model.predict_us(replace(work, ctas_per_active_mp=1)) == pytest.approx(400.035)
     with pytest.raises(ValueError, match="cta_dispatch_ns"):
         replace(model, cta_dispatch_ns=251)
-
-
-def test_s5000_inner_fit_excludes_the_held_out_family_and_all_shape_times():
-    pytest.importorskip("tools.eval_s5000_ablation")
-    pytest.importorskip("tools.s5000_inner_stages_report")
-    from tools.eval_s5000_ablation import evaluate
-    from tools.s5000_inner_stages_report import fit, predict
-    from tilesight.tilelang.s5000_chip import S5000InnerWork
-
-    work = S5000InnerWork(2, 1, 1, 0, 0, 0, 0, 1)
-    fixed = [dict(case=f"fixed-{i}", inventory_family=label, actual_us=3 + i)
-             for i, label in enumerate(("one", "one", "two", "two"))]
-    shapes = [dict(case="new", inventory_family="one", actual_us=4.0)]
-
-    def run(fixed_rows, shape_rows):
-        return evaluate("A+B+C", fixed_rows, shape_rows, lambda row: (work,),
-                        fit_model=fit, predict_model=predict)
-
-    original = run(fixed, shapes)
-    changed = run([dict(row, actual_us=30) if row["inventory_family"] == "one" else row
-                   for row in fixed], [dict(shapes[0], actual_us=400)])
-    assert original["folds"]["one"] == changed["folds"]["one"]
-    assert original["shape_predictions"]["new"]["lofo"] == changed["shape_predictions"]["new"]["lofo"]
-    shape_only = run(fixed, [dict(shapes[0], actual_us=400)])
-    assert original["global_parameters"] == shape_only["global_parameters"]
-    assert original["shape_predictions"] == shape_only["shape_predictions"]
 
 
 @needs_tilelang
@@ -735,17 +549,6 @@ def test_s5000_multi_scc_pairs_ordered_structures_and_rejects_tiny_helpers():
     assert result.ops["main/transcendental/__mir_loop__transcendental_sfu"].count == 240
 
 
-def test_s5000_fp64_sensitivity_is_isolated_from_the_qualified_profile():
-    pytest.importorskip("tools.s5000_static_candidates")
-    from tools.s5000_static_candidates import FP64Sensitivity
-
-    for method in ("set_to_spec", "set_to_microbench"):
-        base = getattr(S5000(), method)()
-        sensitivity = getattr(FP64Sensitivity(), method)()
-        assert getattr(base, "fp64_cuda_core_flops", None) is None
-        assert sensitivity.fp64_cuda_core_flops == sensitivity.fp32_cuda_core_flops / 2
-
-
 def test_s5000_multi_scc_maps_warp_specialized_roles_and_filters_async_sites():
     from types import SimpleNamespace
     import tilesight
@@ -778,3 +581,144 @@ def test_s5000_multi_scc_maps_warp_specialized_roles_and_filters_async_sites():
     assert repriced.barrier_wave_sites == 5
     assert repriced.underfill == 0.375
     assert repriced.body_us == work.body_us
+
+
+@pytest.mark.parametrize("target,arch", [("mp_31", "H200_SXM"), ("musa:mp_31", "B200"), ("sm_90a", "S5000")])
+def test_target_arch_mismatch_refuses_before_lowering(monkeypatch, target, arch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("the target mismatch must refuse before lowering")
+
+    monkeypatch.setattr("tilesight.tilelang.api.capture", unexpected)
+    profile = profile_primfunc(object(), target_arch=target, arch=arch)
+    assert profile.status == "refused"
+    assert profile.refusal["code"] == "TARGET_ARCH_MISMATCH"
+
+
+def test_cli_musa_target_requires_explicit_s5000(tmp_path):
+    import json
+    from tilesight.tilelang.cli import main
+
+    report = tmp_path / "profile.json"
+    assert main(["missing.py:build_kernel", "--target", "mp_31", "--output", str(report)]) == 3
+    assert json.loads(report.read_text())["refusal"]["code"] == "TARGET_ARCH_MISMATCH"
+
+
+@needs_tilelang
+def test_partial_global_copy_prices_region_and_refuses_invalid_shape(kernels):
+    from tilelang import language as T
+    from tilesight.tilelang.errors import Refusal
+    from tilesight.tilelang.translate import _Region, _Walker
+
+    @T.prim_func
+    def partial(A: T.Tensor((64,), "float32"), B: T.Tensor((64,), "float32")):
+        with T.Kernel(1, threads=32):
+            shared = T.alloc_shared((64,), "float32")
+            T.copy(A[4:8], shared[0:4])
+            T.copy(shared[0:4], B[4:8])
+
+    profile = profile_primfunc(partial, target_arch="mp_31", arch="S5000", use_mcc=False)
+    assert profile.status == "complete", profile.refusal
+    launch = profile.result.launches["main"]
+    assert launch.traffic_total.payload_read_bytes == 16
+    assert launch.traffic_total.payload_write_bytes == 16
+    transfers = [op for op in profile.program.items if op.kind in ("load", "store")]
+    assert [(op.src if op.kind == "load" else op.dst).region_bytes for op in transfers] == [16, 16]
+
+    # A non-affine start cannot hide an invalid extent in the volume path.
+    from tilelang import tvm
+    walker = _Walker(profile.capture.planned, profile.capture, {})
+    tensor = next(iter(walker.func.buffer_map.values()))
+    start = tvm.tirx.Var("indirect_start", "int32")
+    with pytest.raises(Refusal) as error:
+        walker._region_slice(_Region(tensor, (start,), (4,)), (8,), "bad copy")
+    assert error.value.code == "REGION_SHAPE_MISMATCH"
+    assert walker._region_slice(_Region(tensor, (start,), (4,)), (4,), "valid copy").region_bytes == 16
+
+
+@needs_tilelang
+def test_trace_budget_is_only_on_mp31(kernels):
+    from dataclasses import replace
+
+    profile = profile_primfunc(kernels[0], target_arch="mp_31", arch="S5000", use_mcc=False)
+    assert profile.status == "complete", profile.refusal
+    assert dict(builder(profile)(1).launches[0].metadata)["frontend_trace_event_budget"] == 250_000
+    for arch in ("H200_SXM", "B200"):
+        cuda = replace(profile, arch_name=arch, capture=replace(profile.capture, target_arch="sm_90a"),
+                       finite_l2=False, mir_work=False, chip_calibration=None, static_precision=False)
+        assert "frontend_trace_event_budget" not in dict(builder(cuda)(1).launches[0].metadata)
+
+
+def test_joint_traffic_assumptions_preserve_guarded_adopted_totals():
+    from types import SimpleNamespace
+    import tilesight
+    from tilesight.tilelang.joint import _scaled_traffic
+
+    kb = tilesight.KernelBuilder("main", grid={"x": 4}, threads=128, residency=1)
+    tensor = kb.tensor("input", (64,), "fp32")
+    fragment = kb.fragment("tile", (16,), "fp32")
+    with kb.expected_issue(0.5):
+        kb.copy_volume(tensor, fragment, write=False, name="guarded", engine="ldst")
+    program = kb.program()
+    arch = S5000().set_to_microbench()
+    before = backend.analyze(program, arch)
+    assert before.launches["main"].traffic_total.ddr_read_bytes == 128
+    assumptions, _ = _scaled_traffic(SimpleNamespace(result=before), {"dram_read_bytes": 96.0, "l2_read_bytes": 144.0})
+    result = backend.analyze(program, arch, context=tilesight.Context(traffic_assumptions=assumptions))
+    traffic = result.launches["main"].traffic_total
+    assert traffic.ddr_read_bytes == 96
+    assert traffic.l2_read_request_bytes == 144
+
+
+def test_dynamic_smem_caps_residency_without_mcc():
+    import tilesight
+
+    kb = tilesight.KernelBuilder("main", grid={"x": 60}, threads=128, residency=1)
+    fragment = kb.fragment("tile", (16,), "fp32")
+    kb.elementwise("init", (), fragment, (("mov", 1, "cuda"),))
+    arch = S5000().set_to_microbench()
+    report = solve(kb.program(), arch, backend.options(), threads_per_cta=128, dynamic_smem_bytes=96 * 1024)
+    assert report.resident_ctas_per_sm == 2
+    assert dict(report.hardware_limits)["dynamic_smem"] == 2
+    assert any("static shared memory" in note for note in report.notes)
+    assert hardware_limits(arch, 128, 96 * 1024 + 1)["dynamic_smem"] == 1
+
+
+@needs_tilelang
+def test_mcc_retry_clears_facts_refusal_and_reprices(kernels, monkeypatch):
+    from tilesight.tilelang.errors import Refusal
+
+    facts = CompilerFacts(256, 0)
+    original = profile_primfunc(kernels[0], target_arch="mp_31", arch="S5000", use_mcc=False)
+    monkeypatch.setattr("tilesight.tilelang.api.extract_mcc", lambda *args, **kwargs: facts)
+    success = profile_with_mcc(original)
+    assert success.compiler_facts is facts and success.residency.resident_ctas_per_sm < original.residency.resident_ctas_per_sm
+
+    def unavailable(*args, **kwargs):
+        raise Refusal("MCC_UNAVAILABLE", "retry failed")
+
+    monkeypatch.setattr("tilesight.tilelang.api.extract_mcc", unavailable)
+    fallback = profile_with_mcc(success)
+    assert fallback.compiler_facts is None and fallback.compiler_refusal["code"] == "MCC_UNAVAILABLE"
+    assert fallback.residency == original.residency and fallback.predicted_s == original.predicted_s
+    assert success.compiler_facts is facts
+
+    monkeypatch.setattr("tilesight.tilelang.api.extract_mcc", lambda *args, **kwargs: facts)
+    recovered = profile_with_mcc(fallback)
+    assert recovered.compiler_facts is facts and recovered.compiler_refusal is None
+    assert recovered.residency == success.residency
+    assert not any("Offline MCC unavailable" in note for note in recovered.notes)
+
+
+def test_private_traffic_single_loop_requires_correspondence():
+    import tilesight
+    from tilesight.tilelang.mcc_facts import LoopComponentFacts
+    from tilesight.tilelang.s5000_chip import private_traffic
+
+    kb = tilesight.KernelBuilder("main", grid={"x": 1}, threads=128, residency=1)
+    tile = kb.fragment("tile", (16,), "fp32")
+    with kb.loop("compute", 100):
+        kb.elementwise("math", (), tile, (("exp", 1, "sfu"),))
+    launch = kb.program().launches[0]
+    helper = LoopComponentFacts(1, {"memory": 1}, 0, private_bytes=16, latch_expected_iterations=3)
+    facts = CompilerFacts(8, 0, total_bb_count=1, loop_component_count=1, loop_components=(helper,))
+    assert private_traffic(facts, launch, (), {}) == (0, 48, 0)

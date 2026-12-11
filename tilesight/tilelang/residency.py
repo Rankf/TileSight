@@ -58,12 +58,12 @@ def hardware_limits(arch: Any, threads_per_cta: int | None,
                 alignment = getattr(arch, "register_allocation_granularity_per_thread", 1)
                 aligned = ((regs + alignment - 1) // alignment) * alignment
                 limits["compiler_register"] = registers // (aligned * slot_threads)
-        smem = compiler_facts.static_smem_bytes + (dynamic_smem_bytes or 0)
-        capacity = getattr(arch, "configurable_smem_capacity", 0)
-        if smem and capacity:
-            granularity = getattr(arch, "occupancy_smem_granularity", 1)
-            allocated = ((smem + granularity - 1) // granularity) * granularity
-            limits["compiler_smem"] = capacity // allocated
+    capacity = getattr(arch, "configurable_smem_capacity", 0)
+    smem = (dynamic_smem_bytes or 0) + (compiler_facts.static_smem_bytes if compiler_facts is not None else 0)
+    if smem and capacity:
+        granularity = getattr(arch, "occupancy_smem_granularity", 1)
+        allocated = ((smem + granularity - 1) // granularity) * granularity
+        limits["compiler_smem" if compiler_facts is not None else "dynamic_smem"] = capacity // allocated
     return limits
 
 
@@ -115,6 +115,10 @@ def solve(program: Any, arch: Any, options: Any, *, threads_per_cta: int | None 
     else:
         residency = next(r for r in range(hardware_ceiling, 0, -1) if not exceeded(r))
         binding = exceeded(residency + 1) | {name for name, cap in limits.items() if cap == residency}
+        # Keep one display label for the same shared-memory bottleneck.
+        # The independent launch limit remains visible in hardware_limits.
+        if "smem" in binding:
+            binding.discard("dynamic_smem")
         binding = tuple(sorted(binding))
         notes = ["residency %d: %s (declared storage per CTA: %s)"
                  % (residency, " and ".join(binding), stored)]

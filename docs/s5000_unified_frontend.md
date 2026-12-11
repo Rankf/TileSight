@@ -30,7 +30,7 @@ Run the same command in the verified CPU-only image. The output directory is cre
 ```bash
 mkdir -p out
 docker run --rm --network none --runtime runc --user "$(id -u):$(id -g)" \
-  -e HOME=/tmp -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e USER=tilesight -e HOME=/tmp -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$PWD:/repo" -w /repo --entrypoint bash \
   tilelang-debugger:s5000-0.1.12-musa.5-tileops-e7eba93 \
   -c '/opt/tileops-ci-v012/bin/python3 -m tilesight.tilelang kernel.py:add_one --target mp_31 --arch S5000 --output out/s5000.json'
@@ -60,7 +60,7 @@ for profile in (compiled, tir_only):
 | Quantity | Specification or CPU-model rate | Provenance |
 |---|---|---|
 | MPs and issue width | 60 MPs, 4 warp schedulers/MP, 32 lanes/warp | S5000/MP31 architecture and MUSA occupancy data |
-| Core clock | 1.50 GHz nominal, 1.75 GHz active | S5000 profile and archived `gemm_mcu_1206` MCU receipt |
+| Core clock | 1.50 GHz nominal, 1.75 GHz active | S5000 profile and measured MCU active clock |
 | Memory and cache | 80 GiB DDR, 60 MiB L2, up to 192 KiB configurable shared memory per MP | Vendor S5000 specifications and MP31 configuration |
 | Register file | 131,072 physical 32-bit registers/MP, 122,880 effective Temp registers for occupancy | Physical hardware profile and driver occupancy audit |
 | FP32 vector | 23.04 TFLOP/s nominal, 26.88 TFLOP/s at active clock | 128 lanes/MP × FMA × chip clock |
@@ -78,7 +78,7 @@ For a CTA with `T` threads and `R` Temp registers per thread, set `W = ceil(T/32
 
 On 2026-12-11, read-only checks of physical cards **6** (`0000:ca:00.0`) and **7** (`0000:da:00.0`) on the host with driver `3.3.5-server` showed 0% compute load, 0 MiB used and no compute processes. Both cards were assigned to an active container with both device mappings. Card 7 also had a dedicated active CI container, and the host agent held both render nodes open. Neither card qualified for exclusive use. No GPU container or benchmark was launched, so there is no throughput receipt. The qualified profile omits `fp64_cuda_core_flops`. The archived Task 8 research runner has an opt-in FP32/2 sensitivity profile with 189 fixed cases and 132 shapes. That assumption is not a measurement.
 
-Hardware sources and archived audits are available in [Moore Threads S5000 specifications](https://en.mthreads.com/product/S5000), [Task 1](../results/task1_summary.md), and [Task 2](../results/task2_summary.md).
+See the [Moore Threads S5000 specifications](https://en.mthreads.com/product/S5000).
 
 ## Verification and progression
 
@@ -158,85 +158,4 @@ A bound hit is within 0.1% of the allowed interval. Spill pricing came off its u
 
 Static analysis can refuse unresolved data-dependent loop bounds, source incompatibilities, and incomplete multi-stage reconstructions. Finite L2 and private-traffic modeling use static working sets and compiler CFG estimates. Runtime sparsity, MoE load imbalance, transaction coalescing, and bank conflicts need S5000 MCU/MUPTI Joint measurements for a direct diagnosis. The runtime observation spine in the CLI is currently NCU-oriented.
 
-All 40 S5000 focused tests passed. The full frontend suite recorded 56 passes and the same 15 legacy CUDA failures as Task 8 in the MUSA image. A clean code-only export ran 31 focused tests and skipped nine research-only checks. The fresh run matched Step 8.4's admitted case IDs, unfitted and deployed per-case predictions, and held-out fold predictions.
-
-See the [Task 3 reference](../results/task3_summary.md), [Task 8 ablations](../results/task8_summary.md), and [Task 9 replay and calibration results](../results/task9_final_production.json) in the research checkout.
-
-## Merge checklist for Rankf/TileSight
-
-1. Verify that the upstream base matches the intended checkout. The inventory below uses `a42ddc6`. Review changes to generic cache binding and API behavior as well as S5000-specific code.
-2. Export a code-only patch from this branch into a separate clone of Rankf/TileSight. Include production code, tests, and this guide. The research runners and full receipt-derived JSON stay on the research branch. The focused tests make research-only checks conditional on those tools being present. The guide's links to archived results refer to the research checkout.
-3. Run `python -m pytest -q tests/tilelang/test_s5000_unified.py` in CPU-only TileLang-MUSA. Run `python -m pytest -q tests/tilelang` in the usual upstream CUDA-capable toolchain for the original frontend routes. Review the patch and commit it locally in the upstream clone before opening a PR.
-
-```bash
-git diff a42ddc6..HEAD --stat -- tilesight tests docs
-git diff a42ddc6..HEAD --stat -- tools results
-# From the research checkout, with the target already at the reviewed base:
-git diff --binary a42ddc6..HEAD -- tilesight tests docs |
-  git -C /path/to/Rankf-TileSight apply --index -
-git -C /path/to/Rankf-TileSight diff --cached --check
-```
-
-### Production, tests and usage guide
-
-```text
- docs/s5000_unified_frontend.md               | 242 ++++++++++++++++
- tests/tilelang/test_s5000_unified.py         | 780 ++++++++++++++++++++++++++++++++++++++++++++++++++++
- tilesight/arch/__init__.py                   |   3 +-
- tilesight/arch/s5000.py                      |  71 +++++
- tilesight/modeling/ops/schema.py             |   2 +
- tilesight/modeling/program/analysis.py       |  16 +-
- tilesight/modeling/program/builder.py        |  74 ++++-
- tilesight/modeling/program/cache_binding.py  | 188 ++++++++++++-
- tilesight/modeling/program/contract.py       |  18 ++
- tilesight/modeling/program/generic_oracle.py |  14 +-
- tilesight/tilelang/__init__.py               |   4 +-
- tilesight/tilelang/api.py                    | 191 +++++++++++--
- tilesight/tilelang/capture.py                |  19 +-
- tilesight/tilelang/cli.py                    |   6 +-
- tilesight/tilelang/emit.py                   | 345 +++++++++++++++++++++--
- tilesight/tilelang/entry.py                  |   5 +-
- tilesight/tilelang/mcc_facts.py              | 390 ++++++++++++++++++++++++++
- tilesight/tilelang/report.py                 |   2 +-
- tilesight/tilelang/residency.py              |  97 ++++---
- tilesight/tilelang/s5000_chip.py             | 210 ++++++++++++++
- tilesight/tilelang/translate.py              | 554 +++++++++++++++++++++++++++++++------
- 21 files changed, 3021 insertions(+), 210 deletions(-)
-```
-
-### Research runners and archived results
-
-```text
- results/task1_summary.md                |     85 +
- results/task1_unified_205.json          |  76372 +++++++++++++++++++++
- results/task2_summary.md                |    204 +
- results/task2_unified_205.json          | 106136 +++++++++++++++++++++++++++++
- results/task3_lofo_validation.json      | 199701 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
- results/task3_summary.md                |    145 +
- results/task4_ablation.json             |  23779 +++++++
- results/task4_summary.md                |    113 +
- results/task5_summary.md                |    100 +
- results/task5_surgical_ablation.json    |  29178 ++++++++
- results/task6_inner_stage_refactor.json |  96216 ++++++++++++++++++++++++++
- results/task6_summary.md                |    129 +
- results/task7_audit.json                | 163232 ++++++++++++++++++++++++++++++++++++++++++++
- results/task7_summary.md                |    230 +
- results/task8_closure.json              | 179012 ++++++++++++++++++++++++++++++++++++++++++++++++
- results/task8_summary.md                |    216 +
- results/task9_final_production.json     | 137099 +++++++++++++++++++++++++++++++++++++
- tools/eval_s5000_ablation.py            |    350 +
- tools/eval_s5000_inner_stages.py        |     61 +
- tools/eval_s5000_production.py          |     93 +
- tools/eval_s5000_promotion_audit.py     |    195 +
- tools/eval_s5000_static_closure.py      |     63 +
- tools/eval_s5000_surgical_ablation.py   |    247 +
- tools/eval_s5000_unified_205.py         |    799 +
- tools/eval_s5000_unified_lofo.py        |    443 +
- tools/s5000_ablation_model.py           |    220 +
- tools/s5000_inner_stages_report.py      |    285 +
- tools/s5000_legacy_model.py             |    104 +
- tools/s5000_promotion_audit_report.py   |    288 +
- tools/s5000_static_candidates.py        |     34 +
- tools/s5000_static_closure_report.py    |    274 +
- 31 files changed, 1015403 insertions(+)
-```
+Run the S5000 frontend tests with TileLang-MUSA in CPU-only Docker. The CUDA frontend examples require the upstream CUDA TileLang build. See the [TileLang frontend guide](../tilesight/tilelang/README.md) for the common API.
