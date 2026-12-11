@@ -22,7 +22,7 @@ from ..ir import Phase, ResourceTiming, Timing
 from ..ops.throughput import UnsupportedThroughputError, bind_work_throughputs
 from .contract import (
     Compute, Load, OpSite, Store, Sync, move_executed_bytes, move_payload_bytes,
-    touches_global,
+    expected_issue_fraction, touches_global,
 )
 from .options import Context, Options
 
@@ -257,6 +257,7 @@ class GenericOracle:
             return self._bind_move(site, binding, cache_view)
         if isinstance(op, Sync):
             extra, extra_source = self._latency_extra(op, {"kind": "sync"})
+            extra *= expected_issue_fraction(op)
             return BoundCost(
                 op_id=op.op_id,
                 timing=Timing(extra),
@@ -308,6 +309,7 @@ class GenericOracle:
         per_resource = {}  # type: Dict[str, float]
         sources = []
         demand = []
+        fraction = expected_issue_fraction(op)
         for item in bindings:
             resource = item.work.engine.name
             if op.engine is not None and resource != op.engine:
@@ -335,10 +337,11 @@ class GenericOracle:
             else:
                 amount = item.work.issue_equivalent_flops or item.work.count
                 unit_note = "%s in %s" % (item.resolution.source, item.resolution.unit)
+            amount *= fraction
             per_sm = capacity / self.view.sm_count
             share = per_sm * self._util(resource) / binding.wave.residency
             per_resource[resource] = per_resource.get(resource, 0.0) + amount / share
-            demand.append((item.work.op_class, resource, unit or item.resolution.unit, amount, item.work.semantic_flops))
+            demand.append((item.work.op_class, resource, unit or item.resolution.unit, amount, item.work.semantic_flops * fraction))
             sources.append("%s:%s[fallback=%s]" % (resource, unit_note, item.resolution.fallback))
         resources = tuple(
             ResourceTiming(name, value) for name, value in sorted(per_resource.items()) if value > 0.0
@@ -354,6 +357,7 @@ class GenericOracle:
             },
             service_max,
         )
+        extra *= fraction
         completion = service_max + extra
         timing = Timing(completion, resources)
         return BoundCost(
@@ -389,8 +393,9 @@ class GenericOracle:
         """Price one move from its read/write-split traffic (modeling is the only source)."""
 
         op = site.op
-        payload = move_payload_bytes(op)
-        executed = move_executed_bytes(op)
+        fraction = expected_issue_fraction(op)
+        payload = move_payload_bytes(op) * fraction
+        executed = move_executed_bytes(op) * fraction
         per_resource = {}  # type: Dict[str, float]
         provenance = [("cost_source", "generic_oracle_move")]
         wave = binding.wave
@@ -499,6 +504,7 @@ class GenericOracle:
             },
             service_max,
         )
+        extra *= fraction
         completion = service_max + extra
         timing = Timing(completion, resources)
         provenance.extend((

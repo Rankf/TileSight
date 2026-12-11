@@ -78,19 +78,23 @@ def _check_version() -> None:
 
 def _target(arch: str) -> Any:
     from tilelang import tvm
+    if arch.startswith(("mp_", "musa:")):
+        return tvm.target.Target({"kind": "musa", "arch": arch.removeprefix("musa:")})
     return tvm.target.Target({"kind": "cuda", "arch": arch})
 
 
 _MECHANISMS = (
     ("tma", re.compile(r"tma_load|tma_store|cp\.async\.bulk")),
+    ("tme", re.compile(r"\btme_(?:load|store)|\b(?:__musa_)?tme\.|\bTME_(?:LD|ST)")),
+    ("sqmma", re.compile(r"sqmma|SQMMA|MP31_\d+x\d+x\d+")),
     ("cp_async", re.compile(r"cp_async|cp\.async\.(ca|cg)")),
     ("wgmma", re.compile(r"wgmma")),
-    ("mma", re.compile(r"\bmma\.sync|tl::mma_sync|ptx_mma|gemm_ss|gemm_rs")),
+    ("mma", re.compile(r"\bmma\.sync|tl::mma_sync|ptx_mma|gemm_ss|gemm_rs|sqmma|SQMMA|MP31_")),
     ("tcgen05", re.compile(r"tcgen05")),
 )
 
 
-def _device_facts(artifact: Any) -> DeviceFacts:
+def _device_facts(artifact: Any, target_arch: str = '') -> DeviceFacts:
     device_mod = getattr(artifact, "device_mod", None)
     if device_mod is None:
         raise Refusal("DEVICE_MODULE_MISSING", "the lowering produced no device module")
@@ -114,6 +118,9 @@ def _device_facts(artifact: Any) -> DeviceFacts:
     dyn = func.attrs.get("dyn_shared_memory_buf")
     source = str(getattr(artifact, "kernel_source", "") or "")
     mechanisms = tuple(name for name, pattern in _MECHANISMS if pattern.search(source))
+    # MUSA also spells TME operations tma_load/tma_store in its templates.
+    if target_arch.startswith(("mp_", "musa:")) and "tma" in mechanisms and "tme" not in mechanisms:
+        mechanisms += ("tme",)
     return DeviceFacts(
         symbol=str(func.attrs.get("global_symbol", gv.name_hint)),
         grid=tuple(get("blockIdx." + a) for a in "xyz"),
@@ -150,7 +157,11 @@ def capture(prim_func: Any, *, target_arch: str, pass_configs: Optional[Mapping[
         raise
     except Exception as error:  # the kernel does not compile: refuse, never continue on a partial lowering
         last = passes[-1] if passes else "before the first pass"
-        message = (str(error).strip().splitlines() or [type(error).__name__])[-1][:300]
+        diagnostic = str(error).strip()
+        if target_arch.startswith(("mp_", "musa:")):
+            message = diagnostic or type(error).__name__
+        else:
+            message = (diagnostic.splitlines() or [type(error).__name__])[-1][:300]
         raise Refusal("LOWERING_FAILED", "TileLang lowering failed after %s: %s" % (last, message)) from error
     if len(planned) != 1:
         raise Refusal("CHECKPOINT_AMBIGUOUS" if planned else "CHECKPOINT_MISSING",
@@ -162,7 +173,7 @@ def capture(prim_func: Any, *, target_arch: str, pass_configs: Optional[Mapping[
     text = module.script()
     return Capture(
         planned=functions[0],
-        device=_device_facts(artifact),
+        device=_device_facts(artifact, target_arch),
         target_arch=target_arch,
         pass_configs=tuple(sorted((str(k), v) for k, v in configs.items())),
         compiler=compiler_identity(),

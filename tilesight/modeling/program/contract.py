@@ -293,6 +293,12 @@ class Op:
         raise NotImplementedError
 
 
+def expected_issue_fraction(op: "Op") -> float:
+    """Expected issue mass, independent of allocation and useful tail-lane masks."""
+    return float(dict(op.metadata).get("expected_issue_fraction", 1.0))
+
+
+
 def _op_common(op: "Op", path: str) -> None:
     _ident(op.op_id, path, "op_id")
     _ident(op.actor, path, "actor")
@@ -1499,6 +1505,18 @@ class Launch:
             if missing:
                 raise _fail(path, "storage_groups", group.name, "references undeclared buffers %s" % missing)
         return buffers, groups
+
+    @property
+    def compiler_smem_bytes(self) -> Optional[int]:
+        """Physical static plus dynamic shared allocation from the compiler."""
+        value = dict(self.metadata).get("compiler_smem_bytes")
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+    def capacity_storage_bytes(self) -> Dict[str, float]:
+        declared = self.storage_bytes()
+        if self.compiler_smem_bytes is not None:
+            declared["smem"] = float(self.compiler_smem_bytes)
+        return declared
 
     def storage_bytes(self) -> Dict[str, float]:
         """Declared SMEM/TMEM bytes of one work unit: each allocation once, alias/ring groups as ``slots x largest member``."""

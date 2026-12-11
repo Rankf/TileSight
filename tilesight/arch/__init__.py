@@ -22,7 +22,8 @@ from .rtx3090 import RTX3090
 from .rtx4090 import RTX4090
 from .rtx5090 import RTX5090
 from .rtx_pro_6000_pcie import RTXPro6000PCIe
+from .s5000 import S5000
 from .t4 import T4
 from .v100 import V100
 
-__all__ = ['Arch', 'A100', 'A100_40G', 'Ampere_A6000', 'ARC770', 'B200', 'B6000', 'H100', 'H100_NVL', 'H100_PCIE', 'H100_SXM', 'H20', 'H200_SXM', 'MI210', 'MI300X', 'MI325X', 'MI50', 'P100', 'RTX3090', 'RTX4090', 'RTX5090', 'RTXPro6000PCIe', 'T4', 'V100']
+__all__ = ['Arch', 'A100', 'A100_40G', 'Ampere_A6000', 'ARC770', 'B200', 'B6000', 'H100', 'H100_NVL', 'H100_PCIE', 'H100_SXM', 'H20', 'H200_SXM', 'MI210', 'MI300X', 'MI325X', 'MI50', 'P100', 'RTX3090', 'RTX4090', 'RTX5090', 'RTXPro6000PCIe', 'S5000', 'T4', 'V100']

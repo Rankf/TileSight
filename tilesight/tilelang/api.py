@@ -13,20 +13,24 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, List, Mapping, Optional
 
 from ..modeling import program as sight
 from . import backend
 from .capture import Capture, capture
 from .diagnose import POLICY, diagnose, loop_service
-from .emit import build
+from .emit import build, inject_mir, lane_enumeration_ids, match_mir_components
 from .entry import KernelRequest, resolve
 from .errors import Refusal
+from .mcc_facts import CompilerFacts, extract as extract_mcc, split_compile_flags
 from .residency import Residency, solve as solve_residency
+from .s5000_chip import (DEFAULT_CALIBRATION, REFERENCE_CALIBRATION, S5000ChipCalibration, S5000InnerWork,
+                         inner_work_from_profile, static_work_from_profile)
 from .translate import LoopN, Op, Program, translate
 
 SCHEMA = "tilesight-tilelang-profile/v1"
+_CONTRACT_ERRORS = {"ContractError", "UnsupportedError", "ModelingValidationError", "LoweringError"}
 
 
 @dataclass
@@ -44,6 +48,29 @@ class Profile:
     observation: Optional[Dict[str, Any]] = None   # joint analysis: measured facts, adopted inputs, steps
     baseline_s: Optional[float] = None               # estimate from compile facts alone (joint analysis)
     notes: List[str] = field(default_factory=list)
+    compiler_facts: Optional[CompilerFacts] = None
+    compiler_refusal: Optional[Dict[str, str]] = None
+    finite_l2: bool = False
+    mir_work: bool = False
+    chip_calibration: Optional[S5000ChipCalibration] = None
+    static_precision: bool = False
+
+    @property
+    def predicted_s(self) -> Optional[float]:
+        """End-to-end prediction, including modeled startup and CTA dispatch."""
+        if self.estimate is None:
+            return None
+        if self.chip_calibration is None:
+            return self.estimate.kernel_body_s
+        return self.chip_calibration.predict_us(self.s5000_work()) * 1e-6
+
+    def s5000_work(self) -> S5000InnerWork:
+        """Return uncalibrated S5000 service terms used for the prediction."""
+        arch_obj = backend.arch(self.arch_name, self.arch_profile)
+        if self.static_precision and self.compiler_facts is not None:
+            launch = builder(self, include_mir=False)(self.estimate.effective_residency).launches[0]
+            return static_work_from_profile(self, launch, arch_obj)
+        return inner_work_from_profile(self, arch_obj)
 
     @property
     def result(self) -> Any:
@@ -66,16 +93,22 @@ class Profile:
                 "arch": self.arch_name, "arch_profile": self.arch_profile, "context": self.context,
             }
             out["launch"] = {"symbol": device.symbol, "threads": device.thread_count,
+                             "device_grid": [axis if isinstance(axis, int) else str(axis) for axis in device.grid],
                              "dynamic_shared_bytes": device.dynamic_shared_bytes,
                              "mechanisms": list(device.mechanisms)}
         if self.program is not None:
             out["launch"].update({"grid": dict(self.program.grid), "warp_specialized": self.program.warp_specialized,
                                   "roles": list(self.program.actors), "bindings": dict(self.program.bindings)})
             out["program"] = _program_payload(self.program)
+        if self.compiler_facts is not None:
+            out["compiler_facts"] = asdict(self.compiler_facts)
+        if self.compiler_refusal is not None:
+            out["compiler_refusal"] = self.compiler_refusal
         if self.residency is not None:
             r = self.residency
-            out["residency"] = {"ctas_per_sm": r.resident_ctas_per_sm, "source": "TileSight declared storage",
-                                "max_blocks_per_sm": r.max_blocks_per_sm, "binding": list(r.binding),
+            out["residency"] = {"ctas_per_sm": r.resident_ctas_per_sm, "source": "TileSight + offline MCC" if self.compiler_facts else "TileSight declared storage",
+                                "max_blocks_per_sm": r.max_blocks_per_sm,
+                                "hardware_limits": dict(r.hardware_limits), "binding": list(r.binding),
                                 "storage_per_cta_bytes": dict(r.storage_per_cta),
                                 "capacity_per_sm_bytes": dict(r.capacity_per_sm),
                                 "unchecked_register_buffers": list(r.unchecked_registers)}
@@ -123,7 +156,8 @@ def _program_payload(program: Program) -> Dict[str, Any]:
                     "barriers": [list(h) for h in x.hints]}
         op: Op = x
         def side(value: Any) -> Any:
-            return value if isinstance(value, (str, type(None))) else {"tensor": value.tensor, "items": [list(i) for i in value.items]}
+            return value if isinstance(value, (str, type(None))) else {"tensor": value.tensor, "items": [list(i) for i in value.items],
+                                                                           "volume_only": value.volume_only}
         return {"op": op.name, "kind": op.kind, "role": op.actor, "window": op.window, "src": side(op.src),
                 "dst": side(op.dst), "engine": op.engine, "inputs": list(op.inputs), "output": op.output,
                 "work_per_element": [list(w) for w in op.ops]}
@@ -175,7 +209,7 @@ def _analysis_payload(profile: Profile) -> Dict[str, Any]:
                     "service_s": {} if group is None else {r: s for r, s in group.service_s},
                     "traffic": _traffic(op.traffic_total)})
     payload = {
-        "estimate": {"kernel_body_s": est.kernel_body_s, "upper_s": est.upper_s, "composition": est.composition,
+        "estimate": {"predicted_s": profile.predicted_s, "kernel_body_s": est.kernel_body_s, "upper_s": est.upper_s, "composition": est.composition,
                      "compile_facts_only_s": profile.baseline_s,
                      "resident_ctas_per_sm": est.residency, "effective_resident_ctas_per_sm": est.effective_residency,
                      "single_cta_kernel_body_s": launch.kernel_body_s,
@@ -188,11 +222,37 @@ def _analysis_payload(profile: Profile) -> Dict[str, Any]:
     return payload
 
 
-def builder(profile: Profile) -> Any:
+def builder(profile: Profile, *, include_mir: bool = True) -> Any:
     """``residency -> tilesight Program`` for this profile's translated kernel."""
 
-    program, mechanisms = profile.program, profile.capture.device.mechanisms
-    return lambda residency: build(program, sight, residency=residency, mechanisms=mechanisms)
+    program, device = profile.program, profile.capture.device
+    facts = profile.compiler_facts
+    promoted = profile.chip_calibration is not None
+    arch_obj = backend.arch(profile.arch_name, profile.arch_profile) if (profile.mir_work or promoted) and facts else None
+
+    def build_at(residency):
+        native = build(program, sight, residency=residency, mechanisms=device.mechanisms,
+                       metadata={"finite_l2": True} if profile.finite_l2 else None)
+        if promoted and arch_obj is not None and device.dynamic_shared_bytes is not None:
+            launch = native.launches[0]
+            capacity = arch_obj.configurable_smem_capacity
+            physical = device.dynamic_shared_bytes + facts.static_smem_bytes
+            if 0 < physical <= capacity < launch.storage_bytes().get("smem", 0):
+                # Shared buffers in planned TIR can later alias or be
+                # reallocated. Use the compiled allocation for admission
+                # only when the logical declaration would reject the CTA.
+                launch = replace(launch, metadata=(*launch.metadata, ("compiler_smem_bytes", physical)))
+                native = replace(native, launches=(launch,))
+        if include_mir and profile.mir_work and facts is not None:
+            lanes = lane_enumeration_ids(program.items) if promoted else ()
+            actors = dict(program.actor_threads) if profile.static_precision else {}
+            components = match_mir_components(native.launches[0], facts.loop_components,
+                                              lane_loops=lanes, actor_threads=actors) if profile.static_precision else ()
+            return inject_mir(native, facts, arch_obj.occupancy_warp_size, lane_loops=lanes,
+                              component_bindings=components, actor_threads=actors)
+        return native
+
+    return build_at
 
 
 def _request(kernel: KernelRequest) -> Dict[str, Any]:
@@ -202,40 +262,119 @@ def _request(kernel: KernelRequest) -> Dict[str, Any]:
             "bindings": dict(kernel.bindings)}
 
 
+def _contract_refusal(error):
+    name = type(error).__name__
+    if name not in _CONTRACT_ERRORS:
+        raise error
+    return {"code": "TILESIGHT_" + name.upper(), "message": str(error)}
+
+
+def _estimate_profile(profile, *, clock_overrides=None, residency_override=None):
+    arch_obj = backend.arch(profile.arch_name, profile.arch_profile)
+    device = profile.capture.device
+    build_program = builder(profile)
+    profile.residency = solve_residency(build_program(1), arch_obj, backend.options(),
+                                        threads_per_cta=device.thread_count,
+                                        dynamic_smem_bytes=device.dynamic_shared_bytes,
+                                        compiler_facts=profile.compiler_facts)
+    profile.notes.extend(profile.residency.notes)
+    residency = residency_override or profile.residency.resident_ctas_per_sm
+    context = None
+    if clock_overrides:
+        context = sight.Context(clock_overrides=tuple(sorted(clock_overrides.items())), label="calibrated")
+        profile.context = {"clock_overrides": dict(clock_overrides)}
+    profile.estimate = backend.estimate(build_program, arch_obj, residency, context=context)
+    profile.status = "complete"
+
+
+def _load_compiler_facts(profile, *, compile_flags=(), cache_dir=None):
+    if profile.capture is None:
+        return
+    capture = profile.capture
+    try:
+        profile.compiler_facts = extract_mcc(capture.kernel_source, symbol=capture.device.symbol,
+                                             target_arch=capture.target_arch,
+                                             compile_flags=split_compile_flags(compile_flags), cache_dir=cache_dir)
+    except Refusal as refusal:
+        profile.compiler_refusal = refusal.payload()
+        profile.notes.append("Offline MCC unavailable. Using the TIR-only residency limits.")
+
+
+def profile_with_mcc(baseline: Profile, *, compile_flags=(), cache_dir=None) -> Profile:
+    """Reuse the same lowering and translation with optional offline MCC facts."""
+    notes = list(baseline.notes)
+    if baseline.residency is not None:
+        count = len(baseline.residency.notes)
+        if count:
+            del notes[-count:]
+    profile = replace(baseline, notes=notes)
+    _load_compiler_facts(profile, compile_flags=compile_flags, cache_dir=cache_dir)
+    if profile.compiler_facts is not None and baseline.status == "complete":
+        profile = replace(profile, status="refused", refusal=None, estimate=None, residency=None)
+        try:
+            _estimate_profile(profile, clock_overrides=profile.context.get("clock_overrides"))
+        except Refusal as refusal:
+            profile.refusal = refusal.payload()
+        except Exception as error:
+            profile.refusal = _contract_refusal(error)
+    elif baseline.residency is not None:
+        profile.notes.extend(baseline.residency.notes)
+    return profile
+
+
+def profile_inner_stages(baseline: Profile, *, finite_l2: bool = True, mir_work: bool = False,
+                         use_compiler_facts: bool = True) -> Profile:
+    """Reprice a captured profile without compiling or changing its frontend route."""
+    if baseline.status != "complete":
+        return baseline
+    profile = replace(baseline, status="refused", refusal=None, estimate=None, residency=None,
+                      finite_l2=finite_l2, mir_work=mir_work, chip_calibration=None, static_precision=False,
+                      notes=list(baseline.notes),
+                      compiler_facts=baseline.compiler_facts if use_compiler_facts else None)
+    try:
+        _estimate_profile(profile, clock_overrides=profile.context.get("clock_overrides"))
+    except Refusal as refusal:
+        profile.refusal = refusal.payload()
+    except Exception as error:
+        profile.refusal = _contract_refusal(error)
+    return profile
+
+
 def profile_request(kernel: KernelRequest, *, arch: str = "H200_SXM", arch_profile: str = "set_to_microbench",
                     clock_overrides: Optional[Mapping[str, float]] = None,
                     residency_override: Optional[int] = None,
-                    prim_func: Any = None) -> Profile:
-    profile = Profile("refused", _request(kernel), arch_name=arch, arch_profile=arch_profile)
+                    prim_func: Any = None, use_mcc: Optional[bool] = None, mcc_cache_dir=None,
+                    compile_flags=(), legacy_s5000: bool = False, s5000_static_precision: bool = True) -> Profile:
+    promoted = arch == "S5000" and kernel.target_arch.removeprefix("musa:") == "mp_31" and not legacy_s5000
+    calibration = DEFAULT_CALIBRATION if s5000_static_precision else REFERENCE_CALIBRATION
+    profile = Profile("refused", _request(kernel), arch_name=arch, arch_profile=arch_profile,
+                      finite_l2=promoted, mir_work=promoted,
+                      chip_calibration=calibration if promoted else None,
+                      static_precision=promoted and s5000_static_precision)
+    factory_flags = ()
     try:
         if prim_func is None:
             resolved = resolve(kernel)
             prim_func, configs = resolved.prim_func, dict(resolved.pass_configs)
             profile.notes.append("pass configs from %s" % resolved.pass_configs_source)
+            factory_flags = resolved.compile_flags
         else:
             configs = dict(kernel.pass_configs or {})
         profile.capture = capture(prim_func, target_arch=kernel.target_arch, pass_configs=configs)
+        compiler_enabled = promoted if use_mcc is None else use_mcc
+        if compiler_enabled:
+            attrs = prim_func.attrs
+            embedded = attrs.get("tilelang_compile_flags") if attrs is not None else None
+            flags = split_compile_flags(embedded) + factory_flags + split_compile_flags(compile_flags)
+            _load_compiler_facts(profile, compile_flags=flags, cache_dir=mcc_cache_dir)
         bindings = dict(kernel.bindings)
         profile.program = translate(profile.capture, bindings)
         profile.notes.extend(profile.program.notes)
-        arch_obj = backend.arch(arch, arch_profile)
-        profile.residency = solve_residency(builder(profile)(1), arch_obj, backend.options())
-        profile.notes.extend(profile.residency.notes)
-        residency = residency_override or profile.residency.resident_ctas_per_sm
-        context = None
-        if clock_overrides:
-            context = sight.Context(clock_overrides=tuple(sorted(clock_overrides.items())), label="calibrated")
-            profile.context = {"clock_overrides": dict(clock_overrides)}
-        profile.estimate = backend.estimate(builder(profile), arch_obj, residency, context=context)
-        profile.status = "complete"
+        _estimate_profile(profile, clock_overrides=clock_overrides, residency_override=residency_override)
     except Refusal as refusal:
         profile.refusal = refusal.payload()
     except Exception as error:  # a TileSight contract violation is a refusal of this program, with the reason
-        name = type(error).__name__
-        if name in ("ContractError", "UnsupportedError", "ModelingValidationError", "LoweringError"):
-            profile.refusal = {"code": "TILESIGHT_" + name.upper(), "message": str(error)}
-        else:
-            raise
+        profile.refusal = _contract_refusal(error)
     return profile
 
 

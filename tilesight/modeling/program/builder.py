@@ -36,6 +36,7 @@ fastest, so ``dispatch_order='linear_block_id'`` matches ``blockIdx``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence as SeqT, Tuple, Union
 
@@ -288,6 +289,11 @@ class LoopContext:
     def anchor(self, op: Union[str, Op]) -> None:
         self.node.anchor = _op_id(op)
 
+    @property
+    def body_operations(self) -> Tuple[Op, ...]:
+        """Operations emitted directly in the loop body, in declaration order."""
+        return tuple(item.op for item in self.node.body if isinstance(item, _Stmt))
+
     def actor_order(self, actor: str, sequence: SeqT[Tuple[Union[str, Op], int]]) -> None:
         """Explicit issue order of one actor: ``[(op, window_offset), ...]`` over exactly its body ops.
 
@@ -417,6 +423,7 @@ class KernelBuilder:
         self._buffer_range = {}  # type: Dict[str, Range]
         self._op_ids = set()  # type: set
         self._counter = 0
+        self._issue_fraction = 1.0
 
     # -- declarations -------------------------------------------------------
 
@@ -444,12 +451,13 @@ class KernelBuilder:
         self._buffers[name] = ref
         return ref
 
-    def shared(self, name: str, shape: SeqT[int], dtype: str, *, stages: Optional[int] = None) -> BufferRef:
+    def shared(self, name: str, shape: SeqT[int], dtype: str, *, stages: Optional[int] = None,
+               carried: bool = False) -> BufferRef:
         """SMEM buffer.  ``stages`` = physical slot count.  ``None``: one slot, except that a buffer *written in
         the body* of ``kb.loop(..., stages=k)`` gets that loop's ``k`` slots (TileLang ``alloc_shared([k, ...])``)."""
 
-        ref = self._buffer(name, "smem", shape, dtype, 1 if stages is None else stages, False, "cta")
-        if stages is None:
+        ref = self._buffer(name, "smem", shape, dtype, 1 if stages is None else stages, carried, "cta")
+        if stages is None and not carried:
             self._inherit_stages.add(name)
         return ref
 
@@ -521,6 +529,18 @@ class KernelBuilder:
         self._op_ids.add(candidate)
         return candidate
 
+    @contextmanager
+    def expected_issue(self, fraction: float):
+        """Charge a conditional statement's expected issue without changing buffer allocation."""
+        if not 0.0 < fraction <= 1.0:
+            raise ContractError("expected issue fraction must be in (0, 1]")
+        saved = self._issue_fraction
+        self._issue_fraction *= fraction
+        try:
+            yield
+        finally:
+            self._issue_fraction = saved
+
     def _record(self, op: Op, reads: SeqT[BufferRef], writes: SeqT[BufferRef], touches: SeqT[BufferRef],
                 actor: str, window_offset: int, resource: Optional[str],
                 partial: SeqT[Tuple[str, float, int]] = (), output_range: Optional[Range] = None,
@@ -532,6 +552,9 @@ class KernelBuilder:
         valid range of what the op writes; it *replaces* the previous range of
         every buffer in ``outputs`` (an overwrite forgets the old contents).
         """
+
+        if self._issue_fraction != 1.0:
+            op = replace(op, metadata={**dict(op.metadata), "expected_issue_fraction": self._issue_fraction})
 
         # Carried buffers: those that are outputs (or explicitly updated) are modified in place, the rest only read.
         modified = [b for b in touches if b in list(outputs)] if updates is None else list(updates)
@@ -632,6 +655,28 @@ class KernelBuilder:
             return self._buffer_copy(src, dst, engine or "ldst", name, actor or "compute", window_offset)
         raise ContractError("copy needs (tensor slice -> buffer), (buffer -> tensor slice) or (buffer -> buffer)")
 
+    def copy_volume(self, tensor: TensorRef, buffer: BufferRef, *, write: bool, engine: str,
+                    name: str, actor: Optional[str] = None, window_offset: int = 0,
+                    footprint: Optional[TensorRef] = None) -> Op:
+        """Copy a tile with known volume, backing footprint and unknown address mapping."""
+        if tensor.dtype != buffer.dtype:
+            raise ContractError("volume transfer requires a matching storage dtype")
+        actor = actor or ("epilogue" if write else "producer")
+        carried = [buffer] if buffer.carried else []
+        plain = [] if buffer.carried else [buffer]
+        original = footprint or tensor
+        metadata = {"volume_only": True, "tensor_dtype": tensor.dtype, "tensor": original.name,
+                    "tensor_bytes": _elements(original.shape) * original.element_bytes}
+        if write:
+            op = Store(self._unique(name), buffer.storage, "global", engine, bytes=buffer.bytes,
+                       actor=actor, reads=(buffer.name,), metadata=metadata)
+        else:
+            op = Load(self._unique(name), "global", buffer.storage, engine, bytes=buffer.bytes,
+                      actor=actor, reads=(buffer.name,) if carried else (),
+                      writes=(buffer.name,) if plain else (), metadata=metadata)
+        return self._record(op, plain if write else [], [] if write else plain, carried, actor,
+                            window_offset, "tma" if engine == "tma" else None, outputs=[] if write else [buffer])
+
     @staticmethod
     def _access(tensor: TensorRef, resolved: ResolvedSlice) -> TileAccess:
         """Tile access whose valid range and tensor extents come from the declared tensor shape."""
@@ -671,19 +716,29 @@ class KernelBuilder:
             return self._buffers[name]
         return self._buffer(name, "register", shape, dtype, 1, False, "warpgroup")
 
-    def _move(self, src: BufferRef, dst: BufferRef, engine: str, op_id: str, actor: str, window_offset: int) -> Op:
+    def copy_region(self, src: BufferRef, dst: BufferRef, elements: int, *, name: str,
+                    actor: str = "compute", window_offset: int = 0) -> Op:
+        """Move a known subregion volume across on-chip storage scopes."""
+        if (src.dtype != dst.dtype or src.storage == dst.storage or
+                not 0 < elements <= min(_elements(src.shape), _elements(dst.shape))):
+            raise ContractError("partial on-chip move must fit both buffers and preserve representation")
+        return self._move(src, dst, "ldst", self._unique(name), actor, window_offset,
+                          elements * DTypeSpec(src.dtype).storage_bytes)
+
+    def _move(self, src: BufferRef, dst: BufferRef, engine: str, op_id: str, actor: str,
+              window_offset: int, volume_bytes: Optional[float] = None) -> Op:
         reads = () if src.carried else (src.name,)
         writes = () if dst.carried else (dst.name,)
         touches = [b for b in (src, dst) if b.carried]
         touch_names = tuple(b.name for b in touches)
         cls = Load if dst.storage == "register" else (Store if src.storage == "register" else Load)
-        op = cls(op_id, src.storage, dst.storage, engine, bytes=src.bytes, actor=actor,
+        op = cls(op_id, src.storage, dst.storage, engine, bytes=src.bytes if volume_bytes is None else volume_bytes, actor=actor,
                  reads=tuple(sorted(set(reads) | set(touch_names))), writes=writes)
         source_range = self._range(src)
-        if len(source_range) != len(dst.shape):
+        if volume_bytes is not None or len(source_range) != len(dst.shape):
             source_range = (None,) * len(dst.shape)
         return self._record(op, [] if src.carried else [src], [] if dst.carried else [dst], touches, actor,
-                            window_offset, None, partial=_entries(self._range(src)), output_range=source_range,
+                            window_offset, None, partial=_entries(self._range(src)) if volume_bytes is None else (), output_range=source_range,
                             outputs=[dst])
 
     def gemm(
@@ -693,6 +748,7 @@ class KernelBuilder:
         out: BufferRef,
         *,
         transpose_b: bool = False,
+        transpose_a: bool = False,
         name: Optional[str] = None,
         actor: str = "tensor",
         window_offset: int = 0,
@@ -704,7 +760,7 @@ class KernelBuilder:
 
         if len(a.shape) != 2 or len(b.shape) != 2:
             raise ContractError("gemm operands must be 2-D tiles")
-        m, k = a.shape
+        m, k = (a.shape[1], a.shape[0]) if transpose_a else a.shape
         bk, n = (b.shape[1], b.shape[0]) if transpose_b else b.shape
         if bk != k:
             raise ContractError("gemm %s@%s: reduction extents %d and %d differ (transpose_b=%s)" % (a.name, b.name, k, bk, transpose_b))
@@ -725,6 +781,8 @@ class KernelBuilder:
         op = Compute(name, spec, engine="tensor", actor=actor,
                      reads=tuple(sorted(set(reads) | {t.name for t in touches})), writes=writes)
         range_a, range_b = self._range(a), self._range(b)
+        if transpose_a:
+            range_a = range_a[::-1]
         b_k, b_n = (range_b[1], range_b[0]) if transpose_b else (range_b[0], range_b[1])
         # Useful work shrinks along m, the reduced axis k and n; the reduced axis
         # does not limit the valid range of the (m, n) output.

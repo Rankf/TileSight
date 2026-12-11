@@ -14,7 +14,7 @@ from ..errors import ModelingError
 from ..native_executor import NativeModelError, NativeModelOptions, RegionEvaluation, evaluate_region
 from .traffic import Traffic, traffic_shares
 from .cache_binding import CacheView, access_id_for, build_cache_view
-from .contract import Compute, Launch, Load, OpSite, Persistent, Pipeline, Program, Store, move_executed_bytes, move_payload_bytes
+from .contract import Compute, Launch, Load, OpSite, Persistent, Pipeline, Program, Store, expected_issue_fraction, move_executed_bytes, move_payload_bytes
 from .generic_oracle import BindingContext, BoundOracle, GenericOracle, UnsupportedCostError, WaveView
 from .lowering import LoweredLaunch, lower_launch
 from .options import Context, Options
@@ -330,7 +330,10 @@ def _analyze_launch(
                             {actor.name: [op_id for op_id, _o in actor.sequence] for actor in loop.body.actors
                              if len(actor.sequence) > 1}))
     # One allocation per buffer name for the whole work unit (loops, sequences, prologues and epilogues alike).
-    declared = launch.storage_bytes()
+    declared = launch.capacity_storage_bytes()
+    if launch.compiler_smem_bytes is not None:
+        notes.append("%s: using %d bytes of compiler-allocated shared storage for capacity; "
+                     "logical buffers and their dependencies are retained" % (launch.name, launch.compiler_smem_bytes))
     unsized = launch.unsized_buffers()
     if unsized:
         notes.append("%s: buffers %s have no sized declaration (Launch.buffers / Pipeline.buffers); their storage is not "
@@ -509,18 +512,19 @@ def _analyze_launch(
             total_count += count
             op_group_traffic[(op.op_id, group_id)] = group_traffic
             traffic_total = traffic_total.add(group_traffic)
+            issue_count = count * expected_issue_fraction(op)
             if isinstance(op, Compute):
                 fraction = group.effective_fraction(op.op_id)
                 if fraction is None:
                     fraction = op.effective_fraction
-                executed_flops += op.executed_flops * count
-                useful_flops += op.executed_flops * fraction * count
+                executed_flops += op.executed_flops * issue_count
+                useful_flops += op.executed_flops * fraction * issue_count
             elif isinstance(op, (Load, Store)):
                 fraction = group.effective_fraction(op.op_id)
                 if fraction is None:
                     fraction = 1.0
-                executed_bytes += move_executed_bytes(op) * count
-                useful_bytes += move_payload_bytes(op) * fraction * count
+                executed_bytes += move_executed_bytes(op) * issue_count
+                useful_bytes += move_payload_bytes(op) * fraction * issue_count
         if isinstance(op, (Load, Store)) and op.access is not None:
             access_ids.append(access_id_for(site))
         op_results.append((site.path, OpResult(

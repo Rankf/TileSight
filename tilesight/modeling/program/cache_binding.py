@@ -19,7 +19,8 @@ modelled is listed in ``CacheView.unsupported``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..cache.api import model_cache
@@ -30,7 +31,7 @@ from ..cache.ir import (
 )
 from .traffic import Traffic
 from ..errors import ModelingError, ModelingValidationError
-from .contract import Launch, Load, OpSite, Persistent, Store, WorkUnits, move_executed_bytes, move_payload_bytes, touches_global
+from .contract import Launch, Load, OpSite, Persistent, Store, WorkUnits, expected_issue_fraction, move_executed_bytes, move_payload_bytes, touches_global
 from .explicit_trace import ExplicitTraceError, run_explicit_trace
 from .options import Context, Options
 from .results import CacheAccessReport, CacheReport, TrafficInterval
@@ -133,7 +134,7 @@ def _entry(site: OpSite, traffic: Traffic, source: str, scope: str, structural: 
     return AccessTraffic(
         rates_source=rates_source,
         access_id=access_id_for(site), op_id=op.op_id, op_path=site.path,
-        tensor=op.access.tensor if op.access is not None else "?",
+        tensor=op.access.tensor if op.access is not None else dict(op.metadata).get("tensor", "?"),
         mode="read" if isinstance(op, Load) else "write",
         per_execution=traffic, interval=_exact_interval(traffic, structural),
         request_count=requests, l1_5_hit_rate=l1_5, l2_served_rate=l2, ddr_miss_rate=ddr,
@@ -272,9 +273,27 @@ def build_cache_view(
                     launch, units, modelled, arch, options, slots, sm_count, accesses, group_accesses,
                 )
             else:
-                report, notes = _explicit(
-                    launch, units, modelled, arch, options, slots, residency, accesses, group_accesses,
-                )
+                # The explicit backend walks every dynamic event even when
+                # sampling observations. Bound work for frontend estimates.
+                trace_budget = dict(launch.metadata).get("frontend_trace_event_budget")
+                event_count = 0
+                if trace_budget is not None:
+                    groups = units.group_counts()
+                    for group_id, group in units.groups:
+                        for site in modelled:
+                            count = groups[group_id]
+                            for loop_id, where in site.chain:
+                                if where == "body":
+                                    count *= launch.bound_trip_count(loops_by_id[loop_id], group)
+                            event_count += count
+                if trace_budget is not None and event_count > trace_budget:
+                    notes = ["cache trace has %d events; bounded frontend analysis prices available volumes as all misses"
+                             % event_count]
+                    path = "bounded_trace_all_miss"
+                else:
+                    report, notes = _explicit(
+                        launch, units, modelled, arch, options, slots, residency, accesses, group_accesses,
+                    )
             approximations.extend(notes)
         except (CacheBindingError, ExplicitTraceError) as error:
             unsupported.append("cache[%s]: %s" % (launch.name, error))
@@ -310,10 +329,12 @@ def build_cache_view(
     for site in sites:
         if site.op.op_id in accesses:
             continue
-        if options.missing_traffic_policy == "assume_miss":
+        volume_only = bool(dict(site.op.metadata).get("volume_only"))
+        if volume_only or path == "bounded_trace_all_miss" or options.missing_traffic_policy == "assume_miss":
             traffic = _assumed_miss(site)
             accesses[site.op.op_id] = _entry(
-                site, traffic, "assumed_all_miss_no_cache_model", "policy_assume_miss", "assumed_all_miss",
+                site, traffic, "volume_only" if volume_only else "assumed_all_miss_no_cache_model",
+                "policy_assume_miss", "non_affine_or_indirect_index" if volume_only else "assumed_all_miss",
                 l1_5=0.0, l2=0.0, ddr=1.0, rates_source="policy_assume_miss",
             )
             approximations.append("%s: traffic assumed all-miss (no cache model result)" % site.path)
@@ -352,6 +373,9 @@ def build_cache_view(
                 "%s: tail tiles scale the logical payload (average useful fraction %.4f over %d executions)"
                 % (site.path, average, total)
             )
+    capacity = getattr(arch, "l2_capacity", None) if dict(launch.metadata).get("finite_l2") else None
+    _apply_issue_and_footprint(launch, moves, units, accesses, group_accesses, overridden,
+                               approximations, slots=slots, capacity=capacity)
     if report is not None:
         report = _final_report(report, accesses, model_predictions, overridden)
     return CacheView(
@@ -360,6 +384,154 @@ def build_cache_view(
         report=report, unsupported=tuple(unsupported), approximations=tuple(approximations),
         problem_digest=problem_digest,
     )
+
+
+def _capacity_read_bytes(demand, baseline, wave_fetches, live_bytes, capacity):
+    """Evict only the repeated first touches of later waves."""
+    if live_bytes <= capacity or wave_fetches <= baseline:
+        return baseline
+    evicted = (min(demand, wave_fetches) - baseline) * (1.0 - capacity / live_bytes)
+    return min(demand, baseline + evicted)
+
+
+def _affine_wave_touches(launch, projections, slots, wave_count):
+    """Count distinct projected CTA coordinates in evenly spaced waves."""
+    if not projections:
+        return {}
+    if launch.mapper.kind == "linear_block_id":
+        sizes = tuple(axis.extent for axis in launch.work_axes)
+
+        def coordinate(i):
+            result = [0] * len(sizes)
+            for a in range(len(sizes) - 1, -1, -1):
+                i, result[a] = divmod(i, sizes[a])
+            return tuple(result)
+    else:
+        coords = launch.instance_coordinates()
+        coordinate = coords.__getitem__
+    samples = min(wave_count, 16)
+    waves = [i * (wave_count - 1) // max(1, samples - 1) for i in range(samples)]
+    totals = dict.fromkeys(projections, 0)
+    for wave in waves:
+        coords = [coordinate(i) for i in range(wave * slots, min(launch.work_count, (wave + 1) * slots))]
+        for key, kept in projections.items():
+            totals[key] += len({tuple(coord[j] for j in kept) for coord in coords})
+    return {key: value * wave_count / samples for key, value in totals.items()}
+
+
+def _apply_issue_and_footprint(launch, moves, units, accesses, per_group, overrides, notes,
+                               *, slots=1, capacity=None):
+    """Price expected branch traffic and apportion one cold footprint per irregular tensor."""
+    loops = {loop.loop_id: loop for loop in launch.loops()}
+    counts = units.group_counts()
+    footprint = {}
+    demand = {}
+    touch_once = {}
+    projected = {}
+    affine = {}
+    jobs = []
+    for site in moves:
+        op = site.op
+        if op.op_id not in accesses:
+            continue
+        fraction = expected_issue_fraction(op)
+        metadata = dict(op.metadata)
+        bounded = (isinstance(op, Load) and op.op_id not in overrides and
+                   metadata.get("volume_only") and metadata.get("tensor_bytes", 0) > 0)
+        entry = accesses[op.op_id]
+        shadow = (capacity is not None and isinstance(op, Load) and op.op_id not in overrides
+                  and entry.interval.structural_approximation == "stable_shadow_representative_iteration"
+                  and op.access is not None)
+        if fraction == 1.0 and not bounded and not shadow:
+            continue
+        repetitions = {}
+        for group_id, group in units.groups:
+            repetitions[group_id] = counts[group_id]
+            for loop_id, where in site.chain:
+                if where == "body":
+                    repetitions[group_id] *= launch.bound_trip_count(loops[loop_id], group)
+        key = accesses[op.op_id].tensor if bounded else None
+        if shadow:
+            axis = {name: i for i, name in enumerate(launch.work_axis_names)}
+            kept = tuple(axis[a] for a in op.access.index_map.work_axes if a in axis)
+            trips = sum(repetitions.values()) / sum(counts.values())
+            unique = math.prod(launch.work_axes[i].extent for i in kept) * trips
+            allocation = op.access.effective_allocation_bytes
+            projected[op.op_id] = kept
+            affine[op.op_id] = (op.access.tensor, unique * allocation, trips, fraction,
+                               entry.per_execution.ddr_read_bytes, entry.per_execution.l2_read_request_bytes)
+        if bounded:
+            footprint[key] = max(footprint.get(key, 0), metadata["tensor_bytes"])
+            for group_id, count in repetitions.items():
+                entry = per_group.get((op.op_id, group_id), accesses[op.op_id])
+                demand[key] = demand.get(key, 0.0) + count * fraction * entry.per_execution.ddr_read_bytes
+                if count:
+                    # Without an index region, count at most one first touch
+                    # of this site per CTA. Inner-loop revisits stay local.
+                    touch_once[key] = (touch_once.get(key, 0.0)
+                                       + counts[group_id] * fraction * entry.per_execution.ddr_read_bytes)
+        jobs.append((op.op_id, fraction, key, repetitions))
+
+    wave_count = math.ceil(sum(counts.values()) / slots)
+    live = dict(footprint)
+    for tensor, allocation, *_ in affine.values():
+        live[tensor] = max(live.get(tensor, 0.0), allocation)
+    live_bytes = sum(live.values())
+    scales = {}
+    for key, value in demand.items():
+        if value == 0:
+            continue
+        compulsory = min(value, footprint[key])
+        per_wave_fetches = min(footprint[key] * wave_count, touch_once[key])
+        priced = (_capacity_read_bytes(value, compulsory, per_wave_fetches, live_bytes, capacity)
+                  if capacity is not None else compulsory)
+        scales[key] = priced / value
+        if capacity is None and priced < value:
+            notes.append(f"{key}: irregular compulsory DDR capped at {footprint[key]:g} bytes; "
+                         "remaining requests are charged at L2")
+        elif priced < value or priced > compulsory:
+            notes.append(f"{key}: irregular DDR {priced:g} bytes (compulsory {compulsory:g}); "
+                         "remaining requests are charged at L2")
+    affine_rates = {}
+    if capacity is not None and wave_count > 1 and live_bytes > capacity:
+        wave_touches = _affine_wave_touches(launch, projected, slots, wave_count)
+        for op_id, (_tensor, _allocation, trips, fraction, old, req) in affine.items():
+            count = trips * sum(counts.values()) * fraction
+            if req <= 0 or count <= 0:
+                continue
+            wave_fetches = wave_touches[op_id] * trips * req * fraction
+            new = _capacity_read_bytes(req * count, old * count, wave_fetches, live_bytes, capacity)
+            if new > old * count:
+                affine_rates[op_id] = new / (req * count)
+                notes.append(f"{op_id}: finite L2 shadow replay raised DDR reads from {old * count:g} to {new:g} bytes")
+    for op_id, fraction, key, repetitions in jobs:
+        ratio = scales.get(key, 1.0)
+
+        def adjusted(entry):
+            traffic = entry.per_execution.scale(fraction)
+            if op_id in affine_rates:
+                target = max(traffic.ddr_read_bytes, traffic.l2_read_request_bytes * affine_rates[op_id])
+                miss = target / traffic.l2_read_request_bytes if traffic.l2_read_request_bytes else 0.0
+                traffic = replace(traffic, ddr_read_bytes=target)
+                return replace(entry, per_execution=traffic,
+                               interval=_exact_interval(traffic, "finite_l2_shadow_replay"),
+                               ddr_miss_rate=miss, l2_served_rate=1 - (entry.l1_5_hit_rate or 0) - miss,
+                               source="finite_l2_shadow_replay", rates_source="finite_l2_wave_model")
+            if ratio < 1.0:
+                traffic = replace(traffic, ddr_read_bytes=traffic.ddr_read_bytes * ratio)
+            return replace(entry, per_execution=traffic, interval=_exact_interval(traffic,
+                           "compulsory_tensor_footprint" if ratio < 1 else entry.interval.structural_approximation),
+                           ddr_miss_rate=ratio if ratio < 1 else entry.ddr_miss_rate,
+                           l2_served_rate=1 - ratio if ratio < 1 else entry.l2_served_rate,
+                           source="volume_compulsory_footprint" if ratio < 1 else entry.source,
+                           rates_source="compulsory_footprint_model" if ratio < 1 else entry.rates_source)
+
+        original = accesses[op_id]
+        accesses[op_id] = adjusted(original)
+        for group_id in repetitions:
+            index = (op_id, group_id)
+            per_group[index] = adjusted(per_group.get(index, original))
+
 
 
 def _with_payload_fraction(entry: AccessTraffic, fraction: float) -> AccessTraffic:

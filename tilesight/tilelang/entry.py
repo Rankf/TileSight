@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Tuple
 
 from .errors import Refusal
+from .mcc_facts import split_compile_flags
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class ResolvedKernel:
     pass_configs_source: str
     source_sha256: str
     name: str
+    compile_flags: Tuple[str, ...] = ()
 
 
 @contextlib.contextmanager
@@ -155,4 +157,5 @@ def resolve(request: KernelRequest) -> ResolvedKernel:
     else:
         configs, source = {}, "default"
     return ResolvedKernel(prim_func, tuple(sorted((str(k), v) for k, v in configs.items())), source, digest,
-                          "%s:%s" % (path.name, request.function))
+                          "%s:%s" % (path.name, request.function),
+                          split_compile_flags(getattr(kernel, "compile_flags", None)))

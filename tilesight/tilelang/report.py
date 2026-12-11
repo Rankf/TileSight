@@ -151,7 +151,7 @@ def render_html(payload: Dict[str, Any]) -> str:
             resident_text = "%d (NCU; TileSight %d, %s)" % (resident, residency["ctas_per_sm"], bound)
         else:
             resident_text = "%d (%s)" % (resident, bound)
-        kpis = [("Estimated kernel time", _us(estimate["kernel_body_s"])),
+        kpis = [("Estimated kernel time", _us(estimate.get("predicted_s", estimate["kernel_body_s"]))),
                 ("Resident CTAs per SM", resident_text),
                 ("Grid × threads", "%s × %d" % (" × ".join(str(v) for v in launch.get("grid", {}).values()), launch.get("threads", 0))),
                 ("Waves (one CTA per SM)", str(estimate["waves_single_cta"]))]

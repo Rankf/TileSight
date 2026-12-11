@@ -47,6 +47,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--prim-func", help="PrimFunc name when the entry returns an IRModule with several")
     p.add_argument("--arch", default="H200_SXM", help="TileSight architecture class")
     p.add_argument("--arch-profile", default="set_to_microbench", help="method that sets the architecture constants")
+    p.add_argument("--no-mcc", action="store_true", help="use TIR-only analysis")
     p.add_argument("--observation", metavar="OBSERVATION.json", help="NCU observation for a joint analysis")
     p.add_argument("--overwrite", action="store_true", help="replace existing report files")
     return p
@@ -88,7 +89,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pass_configs=None if arguments.pass_configs is None else _json_object(arguments.pass_configs, "--pass-configs"),
             bindings=_json_object(arguments.bindings, "--bindings"),
             prim_func_name=arguments.prim_func,
-            arch=arguments.arch, arch_profile=arguments.arch_profile)
+            arch=arguments.arch, arch_profile=arguments.arch_profile,
+            use_mcc=False if arguments.no_mcc else None)
         if observation is not None and profile.status == "complete":
             from .joint import joint
             profile = joint(profile, observation)
@@ -105,7 +107,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if profile.status != "complete":
         print("refused: %(code)s: %(message)s" % profile.refusal, file=sys.stderr)
         return 3
-    print("%s: %.2f us" % (profile.payload()["launch"]["symbol"], profile.estimate.kernel_body_s * 1e6))
+    print("%s: %.2f us" % (profile.payload()["launch"]["symbol"], profile.predicted_s * 1e6))
     return 0
 
 

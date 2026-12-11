@@ -9,8 +9,8 @@ and analyzed. TileLang is imported only when a kernel is profiled.
     profile = profile_source_file("kernels/gemm.py", "build_kernel", factory_args={"m": 8192, "n": 8192, "k": 8192})
 """
 
-from .api import Profile, dumps, profile_primfunc, profile_request, profile_source_file
+from .api import Profile, dumps, profile_primfunc, profile_request, profile_source_file, profile_with_mcc
 from .entry import KernelRequest
 from .errors import Refusal
 
-__all__ = ["KernelRequest", "Profile", "Refusal", "dumps", "profile_primfunc", "profile_request", "profile_source_file"]
+__all__ = ["KernelRequest", "Profile", "Refusal", "dumps", "profile_primfunc", "profile_request", "profile_source_file", "profile_with_mcc"]

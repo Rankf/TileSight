@@ -23,10 +23,12 @@ Main steps:
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from ..modeling.ops.schema import DTypeSpec
 from .capture import Capture
 from .errors import Refusal
 
@@ -42,7 +44,8 @@ def _tirx():
 
 _DTYPES = {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32", "float64": "fp64", "int8": "int8",
            "int32": "int32", "uint8": "uint8", "float8_e4m3": "fp8_e4m3", "float8_e4m3fn": "fp8_e4m3",
-           "float8_e5m2": "fp8_e5m2", "int64": "int64"}
+           "float8_e5m2": "fp8_e5m2", "int64": "int64", "uint32": "uint32",
+           "uint16": "uint16", "int16": "int16", "bool": "bool", "uint1": "bool"}
 
 # Calls that order or fence execution. The builder derives ordering from buffer use and slots;
 # barriers between roles that carry no data are recorded in the notes.
@@ -52,7 +55,7 @@ _SYNC_CALLS = {
     "tl.wait_wgmma", "tl.warpgroup_fence_operand", "tl.set_max_nreg", "tl.no_set_max_nreg", "tl.fence_proxy_async",
     "tl.sync_threads", "tl.sync_thread_partial", "tl.barrier_wait", "tl.barrier_arrive", "tirx.ptx_commit_group",
     "tirx.ptx_wait_group", "tl.cp_async_wait", "tl.cp_async_commit", "tl.warpgroup_arrive", "tl.warpgroup_commit_batch",
-    "tl.warpgroup_wait",
+    "tl.warpgroup_wait", "tl.sync_grid", "tl.ptx_cp_async_barrier_noinc", "tirx.ptx_cp_async_barrier_noinc",
 }
 _REGION_CALLS = {"tl.tileop.region", "tl.region"}  # TileLang 0.1.12, 0.1.14
 _ROLE_BARRIERS = {"tl.named_barrier_arrive", "tl.named_barrier_sync", "tirx.tvm_storage_sync"}
@@ -63,17 +66,18 @@ _SFU = {"tirx.exp2": "exp2", "tirx.exp": "exp", "tirx.log": "log", "tirx.log2": 
         "tirx.acos": "acos", "tirx.sinh": "sinh", "tirx.cosh": "cosh", "tirx.asinh": "asinh", "tirx.acosh": "acosh",
         "tirx.atanh": "atanh", "tirx.pow": "pow", "tl.__exp": "exp", "tl.__exp10": "exp10", "tl.__log": "log",
         "tl.__log2": "log2", "tl.__log10": "log10", "tl.__sin": "sin", "tl.__cos": "cos", "tl.__tan": "tan",
-        "tl.rsqrt": "rsqrt"}
+        "tl.rsqrt": "rsqrt", "tl.ieee_frcp": "rcp", "tl.ieee_fdiv": "div"}
 _CUDA_CALLS = {"tirx.fabs": "abs", "tirx.if_then_else": "select", "tirx.floor": "floor", "tirx.ceil": "ceil",
                "tirx.round": "round", "tirx.nearbyint": "round", "tirx.trunc": "trunc", "tirx.fmod": "fmod",
                "tirx.bitwise_and": "bitwise", "tirx.bitwise_or": "bitwise", "tirx.bitwise_xor": "bitwise",
                "tirx.bitwise_not": "bitwise", "tirx.shift_left": "shift", "tirx.shift_right": "shift",
                "tirx.isnan": "cmp", "tirx.isinf": "cmp", "tirx.isfinite": "cmp", "tirx.copysign": "copysign",
                "tirx.popcount": "popc", "tirx.clz": "clz", "tl.min_nan": "min", "tl.max_nan": "max",
-               "tirx.reinterpret": "mov", "tl.shfl_up_sync": "shfl", "tl.shfl_down_sync": "shfl",
+               "tirx.reinterpret": "mov", "tl.ieee_fmaf": "fma", "tl.max2": "max", "tl.min2": "min", "tl.abs2": "abs", "tl.mul2": "mul", "tl.shfl_up_sync": "shfl", "tl.shfl_down_sync": "shfl",
                "tl.shfl_xor_sync": "shfl", "tl.shfl_sync": "shfl", "tirx.tvm_warp_shuffle": "shfl",
                "tirx.tvm_warp_shuffle_up": "shfl", "tirx.tvm_warp_shuffle_down": "shfl",
                "tirx.tvm_warp_shuffle_xor": "shfl"}
+_WARP_REDUCE = {"tl.warp_reduce_sum": "add", "tl.warp_reduce_max": "max", "tl.warp_reduce_min": "min"}
 _LEAF_CALLS = {"tl.infinity", "tirx.infinity"}
 
 
@@ -87,6 +91,47 @@ def _dtype(dtype: Any) -> str:
 def _op_name(call: Any) -> str:
     op = call.op
     return str(getattr(op, "name", op))
+
+
+def _sync_call(name: str) -> bool:
+    return name in _SYNC_CALLS or name.startswith(("tl.mbarrier_", "tirx.ptx_mbarrier_"))
+
+
+_EXTERN_CALLS = {"tirx.call_extern", "tirx.call_pure_extern"}
+_EXTERN_SCALAR = {
+    "abs": "abs", "fabs": "abs", "floor": "floor", "ceil": "ceil", "trunc": "trunc",
+    "round": "round", "nearbyint": "round", "rint": "round", "fmod": "mod",
+    "remainder": "mod", "min": "min", "max": "max", "fmin": "min", "fmax": "max",
+    "saturate": "clamp", "clamp": "clamp", "isnan": "cmp", "isfinite": "cmp",
+    "isinf": "cmp", "fma": "fma", "mul": "mul", "add": "add", "sub": "sub",
+    "select": "select", "cast": "convert", "copysign": "copysign", "umulhi": "mul", "mulhi": "mul",
+    "bitwise_and": "bitwise", "bitwise_or": "bitwise", "bitwise_xor": "bitwise",
+}
+_EXTERN_SFU = {name.split(".")[-1]: kind for name, kind in _SFU.items() if name.startswith("tirx.")}
+_EXTERN_SFU.update({"fdivide": "div", "fdiv": "div", "divide": "div", "div": "div", "rcp": "rcp"})
+
+
+def _extern_work(call: Any) -> Tuple[str, str]:
+    symbol = str(call.args[0].value)
+    name = symbol.rsplit("::", 1)[-1].lower().lstrip("_")
+    name = re.sub(r"^(?:musa_|cuda_|nv_|ocml_|fast_)", "", name)
+    name = re.sub(r"_(?:rn|rz|rd|ru|ftz)$", "", name)
+    if re.fullmatch(r"shfl(?:_(?:up|down|xor|idx))?(?:_sync)?", name):
+        return "shfl", "cuda"
+    if re.fullmatch(r"vcmp(?:eq|ne|gt|ge|lt|le)[su]?[24]", name):
+        return "cmp", "cuda"
+    packed = re.fullmatch(r"v(min|max|add|sub|abs)[su]?[24]", name)
+    if packed:
+        return packed[1], "cuda"
+    if name.startswith("load_") and len(call.args) == 2:
+        if re.fullmatch(r"load_(?:[fiu](?:8|16|32|64))(?:_evict_(?:first|last))?", name):
+            return "mov", "cuda"
+    for variant in (name, name.removesuffix("f"), name.removesuffix("_f32"), name.removesuffix("_f64")):
+        if variant in _EXTERN_SFU:
+            return _EXTERN_SFU[variant], "sfu"
+        if variant in _EXTERN_SCALAR:
+            return _EXTERN_SCALAR[variant], "cuda"
+    raise Refusal("MATH_CALL_UNSUPPORTED", "no scalar work class for external symbol %s" % symbol)
 
 
 def _elements(shape: Sequence[int]) -> int:
@@ -123,6 +168,7 @@ class Buf:
 class Slice:
     tensor: str
     items: Tuple[Any, ...]          # ("tile", axis) | ("pick", (axes...)) | ("full",)
+    volume_only: bool = False
 
 
 @dataclass
@@ -141,6 +187,9 @@ class Op:
     reducer: str = "sum"
     accumulate: bool = False        # reads its own output (gemm without clear, reduce without clear)
     transpose_b: bool = False
+    transpose_a: bool = False
+    move_elements: Optional[int] = None
+    issue_fraction: float = 1.0
     row_inputs: Tuple[str, ...] = ()  # inputs holding one value per output row
     mapped_inputs: Tuple[str, ...] = ()  # inputs read through an affine map (shape differs from the output)
     ring: Optional[Tuple[str, int]] = None  # ("read"|"write", slot offset c) of a ring access inside a loop
@@ -180,6 +229,7 @@ class LoopN:
     issue_order: Dict[str, List[str]] = field(default_factory=dict)  # role -> op names in program order
     hints: List[Tuple[str, str, int]] = field(default_factory=list)  # (arrive op, gated op, distance)
     meta: Dict[str, Dict[str, Any]] = field(default_factory=dict)    # role -> loop start, barrier events before it
+    lane_enumeration: bool = False
 
 
 @dataclass
@@ -195,9 +245,21 @@ class Program:
     bindings: Tuple[Tuple[str, int], ...] = ()
     work_groups: Tuple[Tuple[str, Tuple[Tuple[str, int], ...]], ...] = ()   # group -> per-loop trips
     work_order: Tuple[Tuple[str, int], ...] = ()                           # runs of CTAs in launch order
+    actor_threads: Tuple[Tuple[str, int], ...] = ()
 
 
 # --------------------------------------------------------------------------- expressions
+
+def _weight_issue(item: Any, fraction: float) -> None:
+    if fraction == 1.0:
+        return
+    if isinstance(item, Op):
+        item.issue_fraction *= fraction
+    else:
+        for nested in item.prologue + item.body + item.epilogue:
+            _weight_issue(nested, fraction)
+
+
 
 class _Env:
     """Substitutions for shape symbols, let-bound names, scalar ``local.var`` values and
@@ -207,7 +269,7 @@ class _Env:
     def __init__(self, bindings: Mapping[Any, int]) -> None:
         tvm = _tvm()
         self.analyzer = tvm.arith.Analyzer()
-        self.vmap: Dict[Any, Any] = {var: tvm.tirx.IntImm("int32", value) for var, value in bindings.items()}
+        self.vmap: Dict[Any, Any] = {var: tvm.tirx.IntImm(var.dtype, value) for var, value in bindings.items()}
         self.loads: Dict[Any, Any] = {}
         self.contents: Dict[Any, Tuple[Tuple[int, ...], Any]] = {}   # buffer data -> (shape, flat values | ("fill", v))
 
@@ -228,7 +290,7 @@ class _Env:
             strides[d] = strides[d + 1] * shape[d + 1]
         base = sum(int(i.value) * strides[d] for d, i in enumerate(indices) if d not in free)
         if not free:
-            return const(values[base])
+            return const(values[base]) if 0 <= base < len(values) else None
         d = free[0]
         line = [values[base + k * strides[d]] for k in range(shape[d])]
         step = line[1] - line[0] if len(line) > 1 else 0
@@ -318,6 +380,10 @@ def _count_ops(value: Any, env: _Env) -> Tuple[Tuple[Tuple[str, float, str], ...
     def visit(expr: Any) -> Optional[int]:
         if isinstance(expr, (tirx.IntImm, tirx.FloatImm, tirx.StringImm, tirx.Var, tirx.BufferLoad)):
             return None
+        if isinstance(expr, tirx.Broadcast):
+            return visit(expr.value)
+        if type(expr).__name__ == "Let":
+            return visit(tirx.stmt_functor.substitute(expr.body, {expr.var: expr.value}))
         if isinstance(expr, tirx.Call) and _op_name(expr) in _LEAF_CALLS:
             return None
         key = int(tvm.ir.structural_hash(expr))
@@ -343,11 +409,19 @@ def _count_ops(value: Any, env: _Env) -> Tuple[Tuple[Tuple[str, float, str], ...
             name = _op_name(expr)
             if name in _SFU:
                 cls, engine = _SFU[name], "sfu"
+            elif name in _WARP_REDUCE:
+                cls, engine = name, "cuda"
             elif name in _CUDA_CALLS:
                 cls, engine = _CUDA_CALLS[name], "cuda"
+            elif name in _EXTERN_CALLS:
+                cls, engine = _extern_work(expr)
+            elif name == "tl.rng_rand_float":
+                cls, engine = "rng", "cuda"
+            elif name == "tirx.address_of":
+                return None
             else:
                 raise Refusal("MATH_CALL_UNSUPPORTED", "no work class for %s" % name)
-            children = list(expr.args)
+            children = list(expr.args[1:] if name in _EXTERN_CALLS else expr.args)
         else:
             raise Refusal("EXPRESSION_UNSUPPORTED", "no work class for %s" % type(expr).__name__)
         child_ids = tuple(c for c in (visit(child) for child in children) if c is not None)
@@ -368,10 +442,18 @@ def _count_ops(value: Any, env: _Env) -> Tuple[Tuple[Tuple[str, float, str], ...
             if muls:
                 fused.add(muls[0])
                 cls = "fma"
+        if cls in _WARP_REDUCE:
+            # Cooperative 32-lane reduction modeled as five shuffle/combine steps.
+            combine = (_WARP_REDUCE[cls], engine)
+            shuffle = ("shfl", engine)
+            counts[combine] = counts.get(combine, 0.0) + 5.0
+            counts[shuffle] = counts.get(shuffle, 0.0) + 5.0
+            continue
         counts[(cls, engine)] = counts.get((cls, engine), 0.0) + 1.0
     if fused:
         counts[("mul", "cuda")] -= float(len(fused))
-    float_dtypes = [str(e.dtype) for e, _c, _g, _k in nodes if str(e.dtype).startswith(("float", "bfloat"))]
+    float_dtypes = [str(e.dtype).split("x", 1)[0] for e, _c, _g, _k in nodes
+                    if str(e.dtype).startswith(("float", "bfloat")) and not str(e.dtype).startswith("float8")]
     compute = _dtype(max(set(float_dtypes), key=float_dtypes.count)) if float_dtypes else "fp32"
     ops = tuple((cls, count, engine) for (cls, engine), count in sorted(counts.items()) if count > 0)
     return ops, compute
@@ -420,6 +502,8 @@ class _Walker:
         self.grid_tags: Dict[Any, str] = {}
         self.splits: Dict[str, Tuple[str, str, int]] = {}
         self.thread_var: Any = None
+        self.thread_axes: Dict[Any, int] = {}
+        self.reducer: Any = None
         self.thread_extent: Optional[int] = None
         self.tensors: Dict[str, Tensor] = {}
         self.views: Dict[str, List[Any]] = {}       # tensor -> boxes read through view declarations
@@ -428,6 +512,7 @@ class _Walker:
         self.bufs: Dict[str, Buf] = {}
         self.loop_vars: Dict[Any, str] = {}
         self.loop_stack: List[Any] = []
+        self.scalarized_parallel_depth = 0
         self.ws = False
         self.notes: List[str] = []
         self.counter = 0
@@ -728,6 +813,20 @@ class _Walker:
         if note not in self.notes:
             self.notes.append(note)
 
+    def _volume_slice(self, tensor: Tensor, what: str) -> Slice:
+        note = "non_affine_or_indirect_index: %s uses logical access volume without inferred cache reuse" % what
+        if note not in self.notes:
+            self.notes.append(note)
+        return Slice(tensor.name, (), volume_only=True)
+
+    def _region_slice(self, region: _Region, shape: Tuple[int, ...], what: str) -> Slice:
+        try:
+            return self._slice(region, shape, what)
+        except Refusal as error:
+            if error.code not in ("INDEX_UNSUPPORTED", "UNBOUND_SYMBOL"):
+                raise
+            return self._volume_slice(self._declared_tensor(region.buffer), "%s (%s)" % (what, error.message))
+
     def _slice(self, region: _Region, tile_shape: Tuple[int, ...], what: str) -> Slice:
         """Global region -> tiled / picked / full dimensions of a tensor declaration.
 
@@ -864,9 +963,11 @@ class _Walker:
                 name = "%s_%s" % (name, tag[-1])
             self.grid.append((var, name, value))
             self.grid_tags[var] = tag
-        elif tag == "threadIdx.x":
-            self.thread_var = var
-            self.thread_extent = self.env.const(extent, "thread extent")
+        elif tag.startswith("threadIdx"):
+            self.thread_axes[var] = bound
+            if tag == "threadIdx.x":
+                self.thread_var = var
+                self.thread_extent = bound
 
     def _attr(self, stmt: Any, actor: Any, out: List[Any]) -> None:
         key = str(stmt.attr_key)
@@ -874,6 +975,14 @@ class _Walker:
             self._bind_launch(str(stmt.node.thread_tag), stmt.node.var, stmt.value)
         elif key == "kWarpSpecializationScope":
             self.ws = True
+        elif key == "reduce_scope":
+            saved = self.reducer
+            self.reducer = stmt.node
+            try:
+                self._stmt(stmt.body, actor, out)
+            finally:
+                self.reducer = saved
+            return
         self._stmt(stmt.body, actor, out)
 
     def _for(self, loop: Any, actor: Any, out: List[Any]) -> None:
@@ -903,14 +1012,26 @@ class _Walker:
             self.loop_extents[loop.loop_var] = extent
         self.loop_stack.append(loop.loop_var)
         counters = self._counters(loop, start)
-        node = LoopN(name, extent, int(stages) if stages is not None else None)
+        lane_enumeration = loop.kind in (tirx.ForKind.PARALLEL, tirx.ForKind.VECTORIZED, tirx.ForKind.UNROLLED)
+        node = LoopN(name, extent, int(stages) if stages is not None else None,
+                     lane_enumeration=lane_enumeration)
         body: List[Any] = []
-        self._stmt(loop.body, actor, body)
+        scalarized = int(loop.kind == tirx.ForKind.PARALLEL)
+        if scalarized:
+            self.notes.append("parallel_point_loop: carried state is priced once per TIR parallel point")
+        self.scalarized_parallel_depth += scalarized
+        try:
+            self._stmt(loop.body, actor, body)
+        finally:
+            self.scalarized_parallel_depth -= scalarized
         for var in counters:
             self.env.loads.pop(var, None)
         self.loop_stack.pop()
         if any(a != actor for a, _item in body):
             raise Refusal("THREAD_PARTITION_UNSUPPORTED", "loop %s contains a role branch" % name)
+        if not body:
+            self.notes.append("empty loop %s has no translated work; scalar address setup is omitted" % name)
+            return
         node.body = [item for _a, item in body]
         node._start = start  # type: ignore[attr-defined]
         out.append((actor, node))
@@ -951,7 +1072,7 @@ class _Walker:
             for _name, expr, used, cache in tables:
                 coords = tuple(index[i] for i in used)
                 if coords not in cache:
-                    value = self.env.analyzer.simplify(tirx.stmt_functor.substitute(
+                    value = self.env.subst(tirx.stmt_functor.substitute(
                         expr, {axes[i][0]: tirx.IntImm(axes[i][0].dtype, c) for i, c in zip(used, coords)}))
                     if not isinstance(value, tirx.IntImm):
                         raise Refusal("UNBOUND_SYMBOL", "trip count %s is not constant per CTA" % expr)
@@ -1022,6 +1143,9 @@ class _Walker:
             self._predicated(stmt, actor, out)
             return
         interval = self._thread_interval(stmt.condition)
+        if interval is not None and self.loop_stack and not self.ws and actor is None:
+            self._guarded(stmt, actor, out, self.env.subst(stmt.condition))
+            return
         if interval is not None:
             self.ws = True
             self._stmt(stmt.then_case, interval, out)
@@ -1038,7 +1162,27 @@ class _Walker:
             if branch is not None:
                 self._stmt(branch, actor, out)
             return
-        raise Refusal("BRANCH_UNSUPPORTED", "condition %s is neither a thread range nor constant" % cond)
+        self._guarded(stmt, actor, out, cond)
+
+    def _guarded(self, stmt: Any, actor: Any, out: List[Any], condition: Any) -> None:
+        """Keep state/dependencies in both arms and price an equal mixture when the split is unknown."""
+        both = stmt.else_case is not None
+        probability = 0.5 if both else 1.0
+        assumption = "equal then/else issue mix" if both else "upper bound for one guarded arm"
+        self.notes.append("guarded_predicate: %s (%s)" % (condition, assumption))
+        bindings, loads = dict(self.env.vmap), dict(self.env.loads)
+        try:
+            for arm in (stmt.then_case, stmt.else_case):
+                if arm is None:
+                    continue
+                statements: List[Any] = []
+                self.env.vmap, self.env.loads = dict(bindings), dict(loads)
+                self._stmt(arm, actor, statements)
+                for _role, item in statements:
+                    _weight_issue(item, probability)
+                out.extend(statements)
+        finally:
+            self.env.vmap, self.env.loads = bindings, loads
 
     def _predicated(self, stmt: Any, actor: Any, out: List[Any]) -> None:
         """Element statements under a thread predicate run on the selected threads; the selection
@@ -1053,14 +1197,17 @@ class _Walker:
         for t in candidates:
             value = self.env.analyzer.simplify(tirx.stmt_functor.substitute(cond, {self.thread_var: tirx.IntImm(self.thread_var.dtype, t)}))
             if not isinstance(value, tirx.IntImm):
-                raise Refusal("BRANCH_UNSUPPORTED", "condition %s depends on more than the thread index" % cond)
+                self._guarded(stmt, actor, out, cond)
+                return
             (chosen if int(value.value) else rest).append(t)
+        if any(any(b - a != selection[1] - selection[0] for a, b in zip(selection, selection[1:]))
+               for selection in (chosen, rest) if len(selection) > 2):
+            self._guarded(stmt, actor, out, cond)
+            return
         for selection, body in ((chosen, stmt.then_case), (rest, stmt.else_case)):
             if body is None or not selection:
                 continue
             step = selection[1] - selection[0] if len(selection) > 1 else 1
-            if any(t != selection[0] + k * step for k, t in enumerate(selection)):
-                raise Refusal("BRANCH_UNSUPPORTED", "threads selected by %s are not evenly spaced" % cond)
             self.thread_select = (selection[0], step, len(selection))
             try:
                 self._stmt(body, actor, out)
@@ -1082,12 +1229,41 @@ class _Walker:
             out.append((actor, Op("barrier", self._unique("sync_bar%d" % int(call.args[1])),
                                   barrier=("sync", int(call.args[1])))))
             return
-        if name in _SYNC_CALLS:
+        if _sync_call(name):
+            if name.endswith("cp_async_barrier_noinc") or name == "tl.sync_grid":
+                out.append((actor, Op("barrier", self._unique(name.rsplit(".", 1)[-1]))))
+                if name == "tl.sync_grid":
+                    self.notes.append("grid_barrier: synchronization retained; cross-CTA service is unmodeled")
             return
         if name in ("tl.tileop.copy", "tl.tileop.tma_copy", "tl.tileop.async_copy"):
             self._copy(call, name, actor, out)
         elif name in ("tl.tileop.gemm", "tl.tileop.wgmma_gemm", "tl.tileop.gemm_py"):
             self._gemm(call, actor, out)
+        elif name in _EXTERN_CALLS and self._extern_transfer(call, actor, out):
+            return
+        elif name == "tirx.tvm_thread_allreduce":
+            self._allreduce(call, actor, out)
+        elif name in ("tl.atomic_add_elem_op", "tl.atomic_max_elem_op", "tl.atomic_min_elem_op"):
+            ptr = call.args[0]
+            if not isinstance(ptr, tirx.Call) or _op_name(ptr) not in ("tl.access_ptr", "tirx.access_ptr"):
+                raise Refusal("OPERATION_UNSUPPORTED", "atomic requires a scalar element pointer")
+            old = ptr.args[0]
+            if not isinstance(old, tirx.BufferLoad):
+                raise Refusal("OPERATION_UNSUPPORTED", "atomic requires a scalar buffer target")
+            combine = {"tl.atomic_add_elem_op": tirx.Add, "tl.atomic_max_elem_op": tirx.Max,
+                       "tl.atomic_min_elem_op": tirx.Min}[name]
+            value = combine(old, call.args[1])
+            self.notes.append("atomic_rmw: prices per-lane read, scalar work and write; contention is unmodeled")
+            self._store(tirx.BufferStore(old.buffer, value, old.indices), actor, out)
+        elif name == "tl.tileop.atomicadd":
+            self._tile_atomic_add(call, actor, out)
+        elif name == "tl.tileop.cumsum":
+            self._prefix_scan(call, actor, out)
+        elif name == "tl.rng_init":
+            state = self._hidden("__rng_state", (self._threads(actor),), "int32")
+            self.notes.append("rng_init: models one initialization work unit per thread")
+            out.append((actor, Op("elementwise", self._unique("rng_init"), output=state.name,
+                                  ops=(("rng_init", 1.0, "cuda"),))))
         elif name == "tl.tileop.fill":
             buf, _ring = self._on_chip(self._region(call.args[0]), "fill", write=True)
             out.append((actor, Op("elementwise", self._unique("fill_" + buf.name), output=buf.name,
@@ -1107,6 +1283,114 @@ class _Walker:
                                   ops=((reducer_op, 1.0, "cuda"),), accumulate=not clear)))
         else:
             raise Refusal("OPERATION_UNSUPPORTED", "no translation for call %s" % name)
+
+    def _tile_atomic_add(self, call: Any, actor: Any, out: List[Any]) -> None:
+        source, target = (self._region(arg) for arg in call.args[:2])
+        if self._scope(source.buffer) == "global" or self._scope(target.buffer) != "global":
+            raise Refusal("OPERATION_UNSUPPORTED", "tile atomic add requires an on-chip source and global target")
+        operand, ring = self._on_chip(source, "atomic add source")
+        previous = self._hidden("atomic_old", operand.shape, target.buffer.dtype)
+        updated = self._hidden("atomic_new", operand.shape, target.buffer.dtype)
+        view = self._region_slice(target, operand.shape, "atomic add target")
+        out.extend([
+            (actor, Op("load", self._unique("atomic_read"), src=view, dst=previous.name, engine="ldst")),
+            (actor, Op("elementwise", self._unique("atomic_add"), inputs=(operand.name, previous.name),
+                       output=updated.name, ops=(("add", 1.0, "cuda"),), ring=ring)),
+            (actor, Op("store", self._unique("atomic_write"), src=updated.name, dst=view, engine="ldst")),
+        ])
+        self.notes.append("atomic_rmw: prices a global read, add and write; contention is unmodeled")
+
+    def _prefix_scan(self, call: Any, actor: Any, out: List[Any]) -> None:
+        source, target = (self._region(arg) for arg in call.args[:2])
+        a, ra = self._on_chip(source, "prefix scan source")
+        b, rb = self._on_chip(target, "prefix scan destination", write=True)
+        axis = self.env.const(call.args[2], "prefix scan axis")
+        if axis < 0:
+            axis += len(source.extents)
+        if not 0 <= axis < len(source.extents) or source.extents != target.extents or a.shape != b.shape:
+            raise Refusal("OPERATION_UNSUPPORTED", "prefix scan needs a constant axis and equal tile shapes")
+        width = source.extents[axis]
+        updates = sum(width - (1 << step) for step in range((width - 1).bit_length()))
+        work = (("add", updates / width, "cuda"),) if updates else (("mov", 1.0, "cuda"),)
+        out.append((actor, Op("elementwise", self._unique("prefix_scan"), inputs=(a.name,),
+                              output=b.name, ops=work, ring=_merge_ring(ra, rb))))
+        self.notes.append("prefix_scan: prices parallel doubling additions; shuffle and synchronization latency are unmodeled")
+
+    def _allreduce(self, call: Any, actor: Any, out: List[Any]) -> None:
+        tirx = self.tirx
+        count = self.env.const(call.args[0], "allreduce arity")
+        values = call.args[1:1 + count]
+        targets = call.args[2 + count:2 + 2 * count]
+        axes = call.args[2 + 2 * count:]
+        reducers = getattr(self.reducer, "result", ())
+        if count != len(reducers) or any(axis not in self.thread_axes for axis in axes):
+            raise Refusal("OPERATION_UNSUPPORTED", "thread allreduce requires a known reducer and bound thread axes")
+        lanes = [(axis, self.thread_axes[axis], "thread") for axis in axes]
+        group = _elements([size for _, size, _ in lanes])
+        for term, val, dst in zip(reducers, values, targets):
+            classes = {tirx.Add: ("sum", "add"), tirx.Max: ("max", "max"), tirx.Min: ("min", "min")}
+            if type(term) not in classes or not isinstance(val, tirx.BufferLoad) or not isinstance(dst, tirx.BufferLoad):
+                raise Refusal("OPERATION_UNSUPPORTED", "unsupported thread allreduce operands or combiner")
+            reducer, cls = classes[type(term)]
+            source, _, _ = self._element_operand(val, lanes, actor, out)
+            output = self._lane_buffer(dst.buffer, lanes, actor)
+            reduced = self._hidden(output.name + "__reduced", (1,), dst.buffer.dtype)
+            terms = self._hidden(output.name + "__terms", (group,), val.buffer.dtype)
+            out.append((actor, Op("elementwise", self._unique("thread_terms"), inputs=(source,),
+                                  output=terms.name, ops=(("mov", 1., "cuda"),),
+                                  mapped_inputs=(source,))))
+            out.append((actor, Op("reduce", self._unique("allreduce"), inputs=(terms.name,),
+                                  output=reduced.name, axis=0, reducer=reducer, ops=((cls, 1., "cuda"),))))
+            out.append((actor, Op("elementwise", self._unique("allreduce_result"), inputs=(reduced.name,),
+                                  output=output.name, ops=(("mov", 1., "cuda"),))))
+        self.notes.append("thread_allreduce: models reduction and broadcast work; exact warp shuffle schedule is unknown")
+
+    def _extern_transfer(self, call: Any, actor: Any, out: List[Any]) -> bool:
+        """Decode pointer-based vector move helpers whose ABI specifies bytes."""
+        tirx = self.tirx
+        symbol = str(call.args[0].value).rsplit("::", 1)[-1]
+        signature = re.fullmatch(r"(load|store)([0-9]+)(?:_evict_(?:first|last))?", symbol)
+        if not signature or len(call.args) != 3 or str(call.dtype) not in ("handle", "void"):
+            return False
+        pointers = call.args[1:]
+        if any(not isinstance(ptr, tirx.Call) or _op_name(ptr) != "tirx.address_of" or
+               not isinstance(ptr.args[0], tirx.BufferLoad) for ptr in pointers):
+            return False
+        dst, src = (ptr.args[0] for ptr in pointers)
+        write = signature[1] == "store"
+        external, local = (dst, src) if write else (src, dst)
+        if self._scope(external.buffer) != "global" or self._scope(local.buffer) == "global":
+            return False
+        width = int(signature[2])
+        element_bytes = DTypeSpec(_dtype(external.buffer.dtype)).storage_bytes
+        if width < element_bytes or width % element_bytes:
+            return False
+        vector = width // element_bytes
+        var, threads, tx = self._thread_lane(actor)
+        lane = tirx.Var("extern_lane", external.indices[-1].dtype)
+        indices = [self.env.subst(i) for i in external.indices]
+        if self.thread_var is not None:
+            indices = [tirx.stmt_functor.substitute(i, {self.thread_var: tx}) for i in indices]
+        indices[-1] += lane
+        lanes = [(var, threads, "thread"), (lane, vector, "serial")]
+        sl, shape, _ = self._pointwise_slice(external.buffer, indices, lanes)
+        if _elements(shape) < vector * threads:
+            # Every thread issues the vector instruction even if sources alias.
+            shape = (threads, vector)
+            sl = self._volume_slice(self._declared_tensor(external.buffer), symbol)
+        tile = self._hidden(self._name(external.buffer) + "__extern", shape, external.buffer.dtype)
+        local_buf = self._lane_buffer(local.buffer, lanes, actor)
+        incoming, outgoing = (local_buf, tile) if write else (tile, local_buf)
+        fraction = min(1.0, _elements(tile.shape) / _elements(outgoing.shape))
+        move = Op("elementwise", self._unique("vector_reinterpret"), inputs=(incoming.name,),
+                  output=outgoing.name, ops=(("mov", fraction, "cuda"),), mapped_inputs=(incoming.name,))
+        if write:
+            out.append((actor, move))
+            out.append((actor, Op("store", self._unique("extern_store"), src=tile.name, dst=sl, engine="ldst")))
+        else:
+            out.append((actor, Op("load", self._unique("extern_load"), src=sl, dst=tile.name, engine="ldst")))
+            out.append((actor, move))
+        return True
 
     def _logical_axis(self, region: _Region, dim: int) -> int:
         shape = [self.env.const(d, "shape") for d in region.buffer.shape]
@@ -1149,25 +1433,29 @@ class _Walker:
         engine = "tma" if name == "tl.tileop.tma_copy" else ("cp_async" if name == "tl.tileop.async_copy" else None)
         if src_global and not dst_global:
             buf, ring = self._on_chip(dst, "copy destination", write=True)
-            sl = self._slice(src, buf.shape, "copy %s -> %s" % (src.buffer.name, buf.name))
+            sl = self._region_slice(src, buf.shape, "copy %s -> %s" % (src.buffer.name, buf.name))
             out.append((actor, Op("load", self._unique("load_" + src.buffer.name), src=sl, dst=buf.name, engine=engine, ring=ring)))
         elif dst_global and not src_global:
             buf, ring = self._on_chip(src, "copy source")
-            sl = self._slice(dst, buf.shape, "copy %s -> %s" % (buf.name, dst.buffer.name))
+            sl = self._region_slice(dst, buf.shape, "copy %s -> %s" % (buf.name, dst.buffer.name))
             out.append((actor, Op("store", self._unique("store_" + dst.buffer.name), src=buf.name, dst=sl, engine=engine, ring=ring)))
         elif not src_global and not dst_global:
             a, ring_a = self._on_chip(src, "copy source")
             b, ring_b = self._on_chip(dst, "copy destination", write=True)
             out.append((actor, Op("move", self._unique("copy_%s_%s" % (a.name, b.name)), src=a.name, dst=b.name,
-                                  engine=engine, ring=ring_a or ring_b)))
+                                  engine=engine, ring=ring_a or ring_b,
+                                  move_elements=(_elements(src.extents) if _elements(a.shape) != _elements(b.shape)
+                                                 else None))))
         else:
-            raise Refusal("OPERATION_UNSUPPORTED", "global-to-global copy")
+            tile = self._hidden(self._name(src.buffer) + "__copy", tuple(src.extents), src.buffer.dtype)
+            a = self._region_slice(src, tile.shape, "global copy source")
+            b = self._region_slice(dst, tile.shape, "global copy destination")
+            out.append((actor, Op("load", self._unique("global_copy_read"), src=a, dst=tile.name, engine="ldst")))
+            out.append((actor, Op("store", self._unique("global_copy_write"), src=tile.name, dst=b, engine="ldst")))
 
     def _gemm(self, call: Any, actor: Any, out: List[Any]) -> None:
         tirx = self.tirx
         a, b, c = (self._region(call.args[i]) for i in range(3))
-        if bool(call.args[3]):
-            raise Refusal("GEMM_LAYOUT_UNSUPPORTED", "transposed A operand")
         clear = call.args[9]
         if isinstance(clear, (bool, int)):
             accumulate = not bool(clear)
@@ -1178,7 +1466,7 @@ class _Walker:
         (ba, ra), (bb, rb) = self._on_chip(a, "gemm A"), self._on_chip(b, "gemm B")
         bc, _rc = self._on_chip(c, "gemm C", write=True)
         out.append((actor, Op("gemm", self._unique("gemm_%s_%s" % (ba.name, bb.name)), inputs=(ba.name, bb.name),
-                              output=bc.name, accumulate=accumulate, transpose_b=bool(call.args[4]),
+                              output=bc.name, accumulate=accumulate, transpose_a=bool(call.args[3]), transpose_b=bool(call.args[4]),
                               ring=_merge_ring(ra, rb))))
 
     # -- element-wise statements -----------------------------------------------------
@@ -1233,7 +1521,7 @@ class _Walker:
         if isinstance(stmt, tirx.IfThenElse):
             return self._element_body(stmt.then_case) and (stmt.else_case is None or self._element_body(stmt.else_case))
         if isinstance(stmt, tirx.Evaluate):
-            return isinstance(stmt.value, tirx.Call) and _op_name(stmt.value) in _SYNC_CALLS
+            return isinstance(stmt.value, tirx.Call) and _sync_call(_op_name(stmt.value))
         if isinstance(stmt, tirx.BufferStore):
             return not (self._scope(stmt.buffer) == "local.var" and stmt.buffer.data not in self.data_vars)
         return False
@@ -1311,14 +1599,18 @@ class _Walker:
         return bool(found)
 
     def _parallel(self, loop: Any, actor: Any, out: List[Any]) -> None:
-        stores: List[Tuple[Any, Any, List[Tuple[Any, int, str]]]] = []
+        stores: List[Tuple[Any, Any, List[Tuple[Any, int, str]], float]] = []
         self._flatten(loop, None, [], stores)
-        for store, value, lanes in stores:
-            self._elementwise(store, value, lanes, actor, out)
+        for store, value, lanes, fraction in stores:
+            emitted: List[Any] = []
+            self._elementwise(store, value, lanes, actor, emitted)
+            for _role, item in emitted:
+                _weight_issue(item, fraction)
+            out.extend(emitted)
 
     def _flatten(self, stmt: Any, cond: Any, lanes: List[Tuple[Any, int, str]],
-                 stores: List[Tuple[Any, Any, List[Tuple[Any, int, str]]]]) -> None:
-        """Element stores with their lanes; ``if`` becomes a predicated store (both paths issue in SIMT)."""
+                 stores: List[Tuple[Any, Any, List[Tuple[Any, int, str]], float]], fraction: float = 1.0) -> None:
+        """Element stores with their lanes; ``if`` becomes a predicated store (unknown two-arm predicates share issue volume)."""
 
         tirx = self.tirx
         if isinstance(stmt, tirx.For):
@@ -1327,25 +1619,28 @@ class _Walker:
             if self.env.const(stmt.min, "element loop start") != 0:
                 self.env.vmap[stmt.loop_var] = stmt.loop_var + stmt.min
             kind = "parallel" if stmt.kind == tirx.ForKind.PARALLEL else "serial"
-            self._flatten(stmt.body, cond, lanes + [(stmt.loop_var, extent, kind)], stores)
+            self._flatten(stmt.body, cond, lanes + [(stmt.loop_var, extent, kind)], stores, fraction)
         elif isinstance(stmt, tirx.SeqStmt):
             for child in stmt.seq:
-                self._flatten(child, cond, lanes, stores)
+                self._flatten(child, cond, lanes, stores, fraction)
         elif type(stmt).__name__ in ("LetStmt", "Bind"):
             self.env.vmap[stmt.var] = stmt.value
             if getattr(stmt, "body", None) is not None:
-                self._flatten(stmt.body, cond, lanes, stores)
+                self._flatten(stmt.body, cond, lanes, stores, fraction)
         elif isinstance(stmt, tirx.IfThenElse):
             c = stmt.condition if cond is None else tirx.And(cond, stmt.condition)
-            self._flatten(stmt.then_case, c, lanes, stores)
+            split = fraction if stmt.else_case is None else fraction * 0.5
+            if stmt.else_case is not None:
+                self.notes.append("guarded_predicate: %s (equal then/else issue mix)" % stmt.condition)
+            self._flatten(stmt.then_case, c, lanes, stores, split)
             if stmt.else_case is not None:
                 n = tirx.Not(stmt.condition)
-                self._flatten(stmt.else_case, n if cond is None else tirx.And(cond, n), lanes, stores)
+                self._flatten(stmt.else_case, n if cond is None else tirx.And(cond, n), lanes, stores, split)
         elif isinstance(stmt, tirx.BufferStore):
             value = stmt.value
             if cond is not None:
                 value = tirx.Select(cond, value, tirx.BufferLoad(stmt.buffer, stmt.indices))
-            stores.append((stmt, value, list(lanes)))
+            stores.append((stmt, value, list(lanes), fraction))
         elif isinstance(stmt, tirx.Evaluate):
             return                                              # a fence inside an element loop
         else:
@@ -1373,7 +1668,7 @@ class _Walker:
         return bool(found)
 
     def _elementwise(self, store: Any, value: Any, lanes: List[Tuple[Any, int, str]], actor: Any,
-                     out: List[Any]) -> None:
+                     out: List[Any], *, atomic_write: bool = False) -> None:
         """One element statement -> loads of global reads, element work (and a reduce for an
         accumulation ``t = t + f`` / ``max`` / ``min`` over lanes ``t`` is not indexed by), and a
         store for a global target."""
@@ -1381,11 +1676,39 @@ class _Walker:
         tirx = self.tirx
         indices = [self.env.subst(i) for i in store.indices]
         value = self.env.subst(value)
+        atoms: List[Any] = []
+        tirx.stmt_functor.post_order_visit(tirx.Evaluate(value), lambda node: atoms.append(node)
+            if isinstance(node, tirx.Call) and _op_name(node) == "tl.atomic_add_ret_elem_op" else None)
+        if atoms:
+            if len(atoms) != 1:
+                raise Refusal("MATH_CALL_UNSUPPORTED", "multiple returning atomics in one expression have ambiguous issue order")
+            atom = atoms[0]
+            ptr = atom.args[0]
+            if not isinstance(ptr, tirx.Call) or _op_name(ptr) not in ("tl.access_ptr", "tirx.access_ptr"):
+                raise Refusal("MATH_CALL_UNSUPPORTED", "returning atomic add requires an element pointer")
+            old = ptr.args[0]
+            if not isinstance(old, tirx.BufferLoad):
+                raise Refusal("MATH_CALL_UNSUPPORTED", "returning atomic add requires a buffer element")
+            saved = tirx.decl_buffer((1,), old.dtype, name=self._unique("atomic_result"), scope="local.var")
+            self.data_vars.add(saved.data)
+            self._elementwise(tirx.BufferStore(saved, old, [0]), old, lanes, actor, out)
+            previous = tirx.BufferLoad(saved, [0])
+            update = tirx.Add(previous, atom.args[1])
+            self._elementwise(tirx.BufferStore(old.buffer, update, old.indices), update, lanes, actor, out,
+                              atomic_write=True)
+            value = tirx.stmt_functor.ir_transform(tirx.Evaluate(value),
+                lambda node: previous if node.same_as(atom) else None, None, ["tirx.Call"]).value
+            self.notes.append("atomic_rmw: retains the pre-update value and prices read, add and write; contention is unmodeled")
         parallel = [l for l in lanes if l[2] == "parallel"]
         scope = self._scope(store.buffer)
         is_data_var = scope == "local.var"
         if not parallel and self.thread_var is not None:
-            per_thread = scope == "local" or is_data_var or self._refers(indices + [value], self.thread_var)
+            private_loads = []
+            tirx.stmt_functor.post_order_visit(tirx.Evaluate(value), lambda node: private_loads.append(node)
+                if isinstance(node, tirx.BufferLoad) and self._scope(node.buffer) == "local" else None)
+            explicit_thread = self._refers(indices + [value], self.thread_var)
+            implicit_thread = not self.scalarized_parallel_depth and (scope == "local" or is_data_var or private_loads or atomic_write)
+            per_thread = explicit_thread or implicit_thread
             if per_thread:
                 var, extent, expr = self._thread_lane(actor)
                 sub = {self.thread_var: expr}
@@ -1401,8 +1724,28 @@ class _Walker:
         reduced = [l for l in active if not any(l[0].same_as(v[0]) for v in target_lanes)]
         combine = None
         if reduced:
-            combine = self._combiner(store, value)
-            value = combine[1]
+            try:
+                if atomic_write:
+                    raise Refusal("PARALLEL_UNSUPPORTED", "atomic update keeps one transaction per lane")
+                combine = self._combiner(store, value)
+            except Refusal as error:
+                if error.code != "PARALLEL_UNSUPPORTED":
+                    raise
+                if target_kind == "global":
+                    old_slice, old_tile = target
+                    new_tile = self._hidden(old_tile.name, space, store.buffer.dtype)
+                    target = (self._volume_slice(self.tensors[old_slice.tensor], "many issuing lanes share an output"), new_tile)
+                    target_buffer = new_tile
+                else:
+                    target_buffer = target
+                # A guarded selection or scratch update can have more issuing
+                # lanes than distinct destinations. Preserve lane work and
+                # serialize the shared state conservatively.
+                self.notes.append("thread_private_mapping: %s updates shared destinations across lanes" %
+                                  target_buffer.name)
+                reduced = []
+            else:
+                value = combine[1]
         elif self._reads_other_element(store, indices, value, lanes):
             raise Refusal("PARALLEL_UNSUPPORTED", "%s reads another element of itself across lanes "
                           "(a recurrence)" % store.buffer.name)
@@ -1413,6 +1756,8 @@ class _Walker:
                     self._scope(node.buffer) == "local.var" and node.buffer.data not in self.data_vars):
                 loads.setdefault("%s%s" % (self._name(node.buffer), [str(i) for i in node.indices]), node)
         tirx.stmt_functor.post_order_visit(tirx.Evaluate(value), collect)
+        for index in indices:
+            tirx.stmt_functor.post_order_visit(tirx.Evaluate(index), collect)
         ops, compute = _count_ops(value, self.env)
         if not ops:
             ops = (("mov", 1.0, "cuda"),)
@@ -1436,7 +1781,15 @@ class _Walker:
             red = _elements(tuple(l[1] for l in reduced))
             kept = _elements(tuple(l[1] for l in active if l not in reduced) or (1,))
             if kept != _elements(target.shape):
-                raise Refusal("PARALLEL_UNSUPPORTED", "%d lanes accumulate into %s%r" % (kept, target.name, target.shape))
+                issue = red * kept / _elements(target.shape)
+                self.notes.append("thread_private_mapping: partial reduction accumulates into %s" % target.name)
+                combiner = (("add" if combine[0] == "sum" else combine[0], issue, "cuda"),)
+                state_reads = tuple(dict.fromkeys(reads + [target.name]))
+                out.append((actor, Op("elementwise", self._unique("partial_reduce_" + target.name),
+                                      inputs=state_reads, output=target.name, compute_dtype=compute,
+                                      mapped_inputs=mapped_for(target.shape),
+                                      ops=tuple((cls, count * issue, eng) for cls, count, eng in ops) + combiner)))
+                return
             partial = self._hidden(target.name + "__terms", (red,) + target.shape, "float32" if compute == "fp32" else store.buffer.dtype)
             out.append((actor, Op("elementwise", self._unique("ew_" + partial.name), inputs=tuple(reads), output=partial.name,
                                   ops=ops, compute_dtype=compute, mapped_inputs=mapped_for(partial.shape))))
@@ -1453,9 +1806,10 @@ class _Walker:
             out.append((actor, Op("store", self._unique("store_" + store.buffer.name), src=hidden.name, dst=sl, engine="ldst")))
             return
         elements, written = _elements(target.shape), _elements(space)
-        if written > elements:
-            raise Refusal("PARALLEL_UNSUPPORTED", "%d lanes write %s%r" % (written, target.name, target.shape))
-        if written < elements:      # a partial update: the work of the written elements, spread over the buffer
+        if written != elements:     # Each issuing lane is charged even when destinations alias.
+            if written > elements:
+                self.notes.append("thread_private_mapping: %d issue lanes update %d elements of %s" %
+                                  (written, elements, target.name))
             ops = tuple((cls, count * written / elements, engine) for cls, count, engine in ops)
         out.append((actor, Op("elementwise", self._unique("ew_" + target.name), inputs=tuple(reads), output=target.name,
                               ops=ops, compute_dtype=compute, row_inputs=tuple(rows),
@@ -1481,10 +1835,12 @@ class _Walker:
             return self._hidden(self._name(buffer) + "__lanes", parallel or threads or (1,), buffer.dtype)
         buf = self._buf(buffer)
         if scope == "local":
-            if not any(l[2] == "thread" for l in lanes):
-                raise Refusal("PARALLEL_UNSUPPORTED", "thread-private %s used outside per-thread code" % buffer.name)
             name = buf.name + "__threads"
-            shape = (self._threads(actor),) + tuple(e for e in buf.shape if e != 1)
+            if not any(l[2] == "thread" for l in lanes):
+                note = "thread_private_mapping: %s retains one logical tile per owning thread" % buffer.name
+                if note not in self.notes:
+                    self.notes.append(note)
+            shape = (self.thread_extent or self._threads(actor),) + tuple(e for e in buf.shape if e != 1)
             if name not in self.bufs:
                 self.bufs[name] = Buf(name, "register", shape, buf.dtype, base=name)
             elif self.bufs[name].shape != shape:
@@ -1612,19 +1968,25 @@ class _Walker:
         try:
             return self._element_slice(tensor, shape, indices, lanes)
         except Refusal as refusal:
-            if refusal.code != "INDEX_UNSUPPORTED" or len(indices) < 2:
+            if refusal.code not in ("INDEX_UNSUPPORTED", "UNBOUND_SYMBOL"):
                 raise
-            strides = [1] * len(shape)
-            for d in range(len(shape) - 2, -1, -1):
-                strides[d] = strides[d + 1] * shape[d + 1]
-            declared = [self.env.const(x, "stride") for x in buffer.strides] if len(buffer.strides) else strides
-            if declared != strides:
-                raise
-            flat = self.env.analyzer.simplify(sum((i * k for i, k in zip(indices, strides)), tirx.IntImm(indices[0].dtype, 0)))
-            try:
-                return self._element_slice(self._flat(tensor, "%s element access" % tensor.name), [_elements(shape)], [flat], lanes)
-            except Refusal:
-                raise refusal
+            if len(indices) >= 2:
+                strides = [1] * len(shape)
+                for d in range(len(shape) - 2, -1, -1):
+                    strides[d] = strides[d + 1] * shape[d + 1]
+                declared = [self.env.const(x, "stride") for x in buffer.strides] if len(buffer.strides) else strides
+                if declared == strides:
+                    flat = self.env.analyzer.simplify(
+                        sum((i * k for i, k in zip(indices, strides)), tirx.IntImm(indices[0].dtype, 0)))
+                    try:
+                        return self._element_slice(self._flat(tensor, "%s element access" % tensor.name),
+                                                   [_elements(shape)], [flat], lanes)
+                    except Refusal as error:
+                        if error.code not in ("INDEX_UNSUPPORTED", "UNBOUND_SYMBOL"):
+                            raise
+            used = [lane for lane in lanes if lane[1] > 1 and self._refers(indices, lane[0])]
+            extent = tuple(lane[1] for lane in used) or (1,)
+            return self._volume_slice(tensor, "%s (%s)" % (tensor.name, refusal.message)), extent, used
 
     def _split_lanes(self, indices: List[Any], lanes: List[Tuple[Any, int, str]]
                      ) -> Tuple[List[Any], List[Tuple[Any, int, str]]]:
@@ -1850,44 +2212,46 @@ def _reroll(items: List[Any], role: str, bufs: Dict[str, Buf], notes: List[str])
 
     loops = [i for i, x in enumerate(items) if isinstance(x, LoopN)]
     if len(loops) != 1:
-        return [x for x in items if not (isinstance(x, Op) and x.kind == "barrier")]
+        return [x for x in items if not (isinstance(x, Op) and x.barrier is not None)]
     position = loops[0]
     loop: LoopN = items[position]
     if any(isinstance(x, LoopN) for x in loop.body):
         return items
     issued = list(loop.body)
-    real = [op for op in issued if op.kind != "barrier"]
+    real = [op for op in issued if op.barrier is None]
+    if not real:
+        return items
     offsets = _offsets(real, bufs)
     low, high = min(offsets), max(offsets)
     for op, offset in zip(real, offsets):
         op.window = offset              # role-local; normalized once roles are merged
     pre_counts: Dict[Tuple[str, int], int] = {}
     for x in items[:position]:
-        if isinstance(x, Op) and x.kind == "barrier":
+        if isinstance(x, Op) and x.barrier is not None:
             pre_counts[x.barrier] = pre_counts.get(x.barrier, 0) + 1
     loop.meta[role] = {"start": getattr(loop, "_start", 0), "pre": pre_counts}
     # Markers: an arrive follows the operation issued before it; a sync gates the next one.
     statements = [op for _o, _i, op in sorted(((-o, i, op) for i, (op, o) in enumerate(zip(real, offsets))),
                                               key=lambda e: (e[0], e[1]))]
     for i, op in enumerate(issued):
-        if op.kind != "barrier":
+        if op.barrier is None:
             continue
         if op.barrier[0] == "arrive":
-            before = next((x for x in reversed(issued[:i]) if x.kind != "barrier"), None)
+            before = next((x for x in reversed(issued[:i]) if x.barrier is None), None)
             if before is None:
                 raise Refusal("BARRIER_UNSUPPORTED", "%s: arrive before any operation of the iteration" % role)
             op.window = before.window
             statements.insert(statements.index(before) + 1, op)
         else:
-            gated = next((x for x in issued[i + 1:] if x.kind != "barrier"), None)
+            gated = next((x for x in issued[i + 1:] if x.barrier is None), None)
             if gated is None:
                 raise Refusal("BARRIER_UNSUPPORTED", "%s: sync after every operation of the iteration" % role)
             op.output = gated.name   # the operation this wait releases
-    loop.issue_order[role] = [op.name for op in issued if not (op.kind == "barrier" and op.barrier[0] == "sync")]
+    loop.issue_order[role] = [op.name for op in issued if not (op.barrier is not None and op.barrier[0] == "sync")]
     loop.body = [op for op in statements]
-    loop._syncs = [op for op in issued if op.kind == "barrier" and op.barrier[0] == "sync"]  # type: ignore[attr-defined]
-    items = [x for x in items[:position] if not (isinstance(x, Op) and x.kind == "barrier")] + [loop] + \
-        [x for x in items[position + 1:] if not (isinstance(x, Op) and x.kind == "barrier")]
+    loop._syncs = [op for op in issued if op.barrier is not None and op.barrier[0] == "sync"]  # type: ignore[attr-defined]
+    items = [x for x in items[:position] if not (isinstance(x, Op) and x.barrier is not None)] + [loop] + \
+        [x for x in items[position + 1:] if not (isinstance(x, Op) and x.barrier is not None)]
     position = items.index(loop)
     if high == low:
         return items
@@ -1961,7 +2325,7 @@ def _rename_axis(items: List[Any], old: str, new: str) -> None:
                 setattr(op, attr, Slice(value.tensor, tuple(
                     ("tile", new) if item == ("tile", old) else
                     (("pick", tuple(new if a == old else a for a in item[1])) if item[0] == "pick" else item)
-                    for item in value.items)))
+                    for item in value.items), value.volume_only))
 
 
 def _structure(walked: List[Tuple[Optional[Tuple[int, int]], Any]], walker: _Walker) -> Tuple[List[Any], Tuple[str, ...]]:
@@ -1973,12 +2337,16 @@ def _structure(walked: List[Tuple[Optional[Tuple[int, int]], Any]], walker: _Wal
                 _offsets_into_windows(item, walker.bufs)
         return items, ()
     names = _actor_names(walked)
-    shared = [item for actor, item in walked if actor is None]
-    if shared:
-        raise Refusal("THREAD_PARTITION_UNSUPPORTED", "work outside every role of a warp-specialized kernel")
+    shared_positions = [i for i, (actor, _) in enumerate(walked) if actor is None]
+    role_positions = [i for i, (actor, _) in enumerate(walked) if actor is not None]
+    if any(role_positions[0] < i < role_positions[-1] for i in shared_positions):
+        raise Refusal("THREAD_PARTITION_UNSUPPORTED", "CTA-wide work interleaved with specialized roles")
+    before = [_tag(item, "compute") for actor, item in walked[:role_positions[0]] if actor is None]
+    after = [_tag(item, "compute") for actor, item in walked[role_positions[-1]+1:] if actor is None]
     streams: "OrderedDict[str, List[Any]]" = OrderedDict()
     for actor, item in walked:
-        streams.setdefault(names[actor], []).append(_tag(item, names[actor]))
+        if actor is not None:
+            streams.setdefault(names[actor], []).append(_tag(item, names[actor]))
     for role in list(streams):
         streams[role] = _reroll(streams[role], role, walker.bufs, walker.notes)
     loops = {role: [x for x in items if isinstance(x, LoopN)] for role, items in streams.items()}
@@ -1987,12 +2355,13 @@ def _structure(walked: List[Tuple[Optional[Tuple[int, int]], Any]], walker: _Wal
                       % {k: [l.name for l in v] for k, v in loops.items() if len(v) > 1})
     with_loop = [role for role, v in loops.items() if v]
     if not with_loop:
-        return [x for items in streams.values() for x in items], tuple(streams)
+        return before + [x for items in streams.values() for x in items] + after, tuple(streams)
     trips = {loops[role][0].trips for role in with_loop}
     if len(trips) != 1:
         raise Refusal("WS_LOOP_STRUCTURE_UNSUPPORTED", "role loops run different iteration counts %s" % sorted(trips))
     first = loops[with_loop[0]][0]
-    merged = LoopN(first.name, first.trips, None)
+    merged = LoopN(first.name, first.trips, None,
+                   lane_enumeration=all(loops[role][0].lane_enumeration for role in with_loop))
     syncs: List[Op] = []
     for role, items in streams.items():
         position = next((i for i, x in enumerate(items) if isinstance(x, LoopN)), None)
@@ -2018,7 +2387,7 @@ def _structure(walked: List[Tuple[Optional[Tuple[int, int]], Any]], walker: _Wal
     _pair_barriers(merged, syncs, walker.notes)
     rings = [walker.bufs[n].slots for op in merged.body if isinstance(op, Op) for n in _writes(op) if walker.bufs[n].slots]
     merged.stages = max([merged.stages or 0] + rings) or 1
-    return [merged], tuple(streams)
+    return before + [merged] + after, tuple(streams)
 
 
 def _pair_barriers(loop: LoopN, syncs: List[Op], notes: List[str]) -> None:
@@ -2029,7 +2398,7 @@ def _pair_barriers(loop: LoopN, syncs: List[Op], notes: List[str]) -> None:
     iterations after the arrive.
     """
 
-    arrives = [op for op in loop.body if isinstance(op, Op) and op.kind == "barrier"]
+    arrives = [op for op in loop.body if isinstance(op, Op) and op.barrier is not None]
     by_name = {op.name: op for op in loop.body if isinstance(op, Op)}
     ids = sorted({op.barrier[1] for op in arrives} | {op.barrier[1] for op in syncs})
     for barrier in ids:
@@ -2129,14 +2498,15 @@ def _apply_splits(items: List[Any], splits: Dict[str, Tuple[str, str, int]]) -> 
             new_items = []
             for item in value.items:
                 if item[0] == "tile" and item[1] in splits:
-                    raise Refusal("INDEX_UNSUPPORTED", "%s tiles grid axis %s, which is also split" % (op.name, item[1]))
+                    setattr(op, attr, Slice(value.tensor, (), volume_only=True))
+                    break
                 if item[0] == "pick":
                     axes: List[str] = []
                     for axis in item[1]:
                         axes.extend((splits[axis][0], splits[axis][1]) if axis in splits else (axis,))
                     item = ("pick", tuple(axes))
                 new_items.append(item)
-            setattr(op, attr, Slice(value.tensor, tuple(new_items)))
+            setattr(op, attr, Slice(value.tensor, tuple(new_items), value.volume_only))
 
 
 def translate(capture: Capture, bindings: Mapping[str, Any]) -> Program:
@@ -2149,6 +2519,23 @@ def translate(capture: Capture, bindings: Mapping[str, Any]) -> Program:
                             % (walker.thread_extent, capture.device.threads[0]))
     items, actors = _structure(walked, walker)
     _apply_splits(items, walker.splits)
+    def mark_shared_updates(nodes):
+        for node in nodes:
+            if not isinstance(node, LoopN):
+                continue
+            writers = {}
+            for op in node.body:
+                if isinstance(op, Op):
+                    for name in _writes(op):
+                        writers.setdefault(name, []).append(op)
+            for name, ops in writers.items():
+                buf = walker.bufs[name]
+                if buf.storage == "smem" and buf.slots is None and len(ops) > 1 and all(
+                        op.kind == "elementwise" for op in ops):
+                    buf.carried = True
+            mark_shared_updates(node.body)
+
+    mark_shared_updates(items)
     _mark_carried(items, walker.bufs)
     _ssa(items, walker.bufs)
     order = {"blockIdx.x": 0, "blockIdx.y": 1, "blockIdx.z": 2}
@@ -2186,4 +2573,5 @@ def translate(capture: Capture, bindings: Mapping[str, Any]) -> Program:
         walker.notes.append("trip counts vary with the CTA (%s): %d work groups"
                             % (", ".join("%s = %s" % (l.name, l.trips) for l in varying), len(groups)))
     return Program(grid, capture.device.thread_count, walker.tensors, walker.bufs, items, actors,
-                   walker.ws or bool(actors), walker.notes, walker.bindings, groups, order_runs)
+                   walker.ws or bool(actors), walker.notes, walker.bindings, groups, order_runs,
+                   tuple((role, hi - lo) for (lo, hi), role in _actor_names(walked).items()))
